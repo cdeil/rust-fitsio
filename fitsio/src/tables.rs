@@ -5,6 +5,7 @@ use crate::hdu::{FitsHdu, HduInfo};
 use crate::longnam::*;
 use crate::stringutils::status_to_string;
 use crate::types::{DataType, HasFitsDataType};
+use std::convert::TryFrom;
 use std::ffi;
 use std::ops::Range;
 use std::ptr;
@@ -291,18 +292,46 @@ impl ReadsCol for String {
                     .position(|desc| desc.name == test_name)
                     .ok_or_else(|| Error::Message(format!("Cannot find column {:?}", test_name)))?;
 
-                /* Set up the storage arrays for the column string values */
-                let mut raw_char_data: Vec<*mut libc::c_char> = Vec::with_capacity(num_output_rows);
-
-                let mut status = 0;
-                // CFITSIO copies up to the full field width (which may be
-                // larger than a TDISPn display width) and then writes a NUL
-                // terminator, so each buffer needs the field width plus one.
                 let data_type = &column_descriptions[column_number].data_type;
-                let width = column_display_width(fits_file, column_number)?
-                    .max(data_type.repeat)
-                    .max(data_type.width)
-                    + 1;
+                let display_width = column_display_width(fits_file, column_number)?;
+                let mut field_width = data_type.repeat.max(data_type.width);
+                if matches!(data_type.typ, ColumnDataType::Text | ColumnDataType::String) {
+                    let mut physical_width = 0;
+                    let mut type_code = 0;
+                    let mut status = 0;
+                    unsafe {
+                        crate::sys::ffgtclll(
+                            fits_file.as_raw(),
+                            (column_number + 1) as libc::c_int,
+                            &mut type_code,
+                            ptr::null_mut(),
+                            &mut physical_width,
+                            &mut status,
+                        );
+                    }
+                    check_status(status)?;
+                    let physical_width =
+                        usize::try_from(physical_width).map_err(|_| "invalid FITS string width")?;
+                    field_width = field_width.max(physical_width);
+                    if type_code == crate::sys::TSTRING as libc::c_int
+                        && display_width < physical_width
+                        && !range.is_empty()
+                        && unsafe { crate::sys::ffvers(&mut 0.0) } >= 4.08
+                    {
+                        return read_full_width_strings(
+                            fits_file,
+                            column_number,
+                            range,
+                            physical_width,
+                        );
+                    }
+                }
+
+                // Older CFITSIO can return the full field even when TDISP
+                // specifies a narrower display width. Leave room for its NUL.
+                let width = display_width.max(field_width) + 1;
+                let mut raw_char_data: Vec<*mut libc::c_char> = Vec::with_capacity(num_output_rows);
+                let mut status = 0;
 
                 let mut vecs: Vec<Vec<libc::c_char>> = Vec::with_capacity(num_output_rows);
                 for _ in 0..num_output_rows {
@@ -350,6 +379,99 @@ impl ReadsCol for String {
         // XXX Ineffient but works
         Self::read_col_range(fits_file, name, &(idx..idx + 1)).map(|v| v[0].clone())
     }
+}
+
+/// CFITSIO 4.8 applies TDISP when reading character fields as strings.
+fn read_full_width_strings(
+    fits_file: &mut FitsFile,
+    column_number: usize,
+    range: &Range<usize>,
+    width: usize,
+) -> Result<Vec<String>> {
+    use crate::sys::{ffgacl, ffgtbb, ASCII_TBL};
+
+    let file = unsafe { fits_file.as_raw() };
+    let column = (column_number + 1) as libc::c_int;
+    let mut status = 0;
+
+    let row_count = range.end - range.start;
+    let byte_count = row_count
+        .checked_mul(width)
+        .and_then(|bytes| i64::try_from(bytes).ok())
+        .ok_or("FITS string column range is too large")?;
+    let first_row = i64::try_from(range.start)
+        .ok()
+        .and_then(|row| row.checked_add(1))
+        .ok_or("FITS row number is too large")?;
+    let mut bytes = vec![0; byte_count as usize];
+    let mut hdu_type = 0;
+    unsafe { fits_get_hdu_type(file, &mut hdu_type, &mut status) };
+    check_status(status)?;
+
+    if hdu_type == ASCII_TBL as libc::c_int {
+        // ASCII columns have a fixed byte offset in each row (TBCOLn).
+        let mut offset = 0;
+        unsafe {
+            ffgacl(
+                file,
+                column,
+                ptr::null_mut(),
+                &mut offset,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+                &mut status,
+            );
+        }
+        check_status(status)?;
+        for (row, field) in (first_row..).zip(bytes.chunks_exact_mut(width)) {
+            unsafe {
+                ffgtbb(
+                    file,
+                    row,
+                    offset as i64,
+                    width as i64,
+                    field.as_mut_ptr(),
+                    &mut status,
+                );
+            }
+            check_status(status)?;
+        }
+    } else {
+        // A binary A column can be read as a byte vector. This keeps CFITSIO's
+        // flattened order for columns containing several strings per row.
+        unsafe {
+            fits_read_col_byt(
+                file,
+                column,
+                first_row,
+                1,
+                byte_count,
+                0,
+                bytes.as_mut_ptr(),
+                ptr::null_mut(),
+                &mut status,
+            );
+        }
+        check_status(status)?;
+    }
+
+    bytes
+        .chunks_exact(width)
+        .map(|field| {
+            let end = field.iter().rposition(|&byte| byte != b' ').unwrap_or(0) + 1;
+            let value = field[..end]
+                .iter()
+                .copied()
+                .filter(|&byte| byte != 0)
+                .collect();
+            String::from_utf8(value)
+        })
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .map_err(Into::into)
 }
 
 /// Trait representing the ability to write column data
@@ -1292,24 +1414,72 @@ mod test {
 
     #[test]
     fn test_read_string_col_with_narrower_tdisp() {
-        with_temp_file(|filename| {
-            let data_to_write = vec!["ABCDEFGHIJKLMNOP".to_string()];
-            let mut f = FitsFile::create(filename).open().unwrap();
-            let table_description = vec![ColumnDescription::new("bar")
-                .with_type(ColumnDataType::String)
-                .that_repeats(16)
-                .create()
-                .unwrap()];
-            let hdu = f
-                .create_table("foo".to_string(), &table_description)
-                .unwrap();
-            hdu.write_col(&mut f, "bar", &data_to_write).unwrap();
-            // The display width (4) is smaller than the field width (16)
-            hdu.write_key(&mut f, "TDISP1", "A4").unwrap();
+        for ascii in [false, true] {
+            with_temp_file(|filename| {
+                let values = ["ABCDEFGHIJKLMNOP", "AB CD    EF", " ", "More text"];
+                let mut f = FitsFile::create(filename).open().unwrap();
+                let hdu = if ascii {
+                    let mut status = 0;
+                    let mut names = [
+                        b"number\0".as_ptr() as *mut libc::c_char,
+                        b"value\0".as_ptr() as *mut libc::c_char,
+                    ];
+                    let mut formats = [
+                        b"I2\0".as_ptr() as *mut libc::c_char,
+                        b"A16\0".as_ptr() as *mut libc::c_char,
+                    ];
+                    unsafe {
+                        crate::sys::ffcrtb(
+                            f.as_raw(),
+                            crate::sys::ASCII_TBL as libc::c_int,
+                            0,
+                            2,
+                            names.as_mut_ptr(),
+                            formats.as_mut_ptr(),
+                            ptr::null_mut(),
+                            ptr::null(),
+                            &mut status,
+                        );
+                    }
+                    check_status(status).unwrap();
+                    f.hdu(1).unwrap()
+                } else {
+                    let columns = [
+                        ColumnDescription::new("number")
+                            .with_type(ColumnDataType::Int)
+                            .create()
+                            .unwrap(),
+                        ColumnDescription::new("value")
+                            .with_type(ColumnDataType::String)
+                            .that_repeats(16)
+                            .create()
+                            .unwrap(),
+                    ];
+                    f.create_table("table", &columns).unwrap()
+                };
+                let expected = values.map(str::to_owned);
+                hdu.write_col(&mut f, "value", &expected).unwrap();
+                hdu.write_key(&mut f, "TDISP2", "A4").unwrap();
+                drop(f);
 
-            let data: Vec<String> = hdu.read_col(&mut f, "bar").unwrap();
-            assert_eq!(data, data_to_write);
-        });
+                let mut f = FitsFile::open(filename).unwrap();
+                let hdu = f.hdu(1).unwrap();
+                assert_eq!(
+                    hdu.read_col::<String>(&mut f, "value").unwrap(),
+                    expected,
+                    "ASCII table: {ascii}"
+                );
+                assert_eq!(
+                    hdu.read_col_range::<String>(&mut f, "value", &(1..3))
+                        .unwrap(),
+                    expected[1..3]
+                );
+                assert_eq!(
+                    hdu.read_cell_value::<String>(&mut f, "value", 3).unwrap(),
+                    expected[3]
+                );
+            });
+        }
     }
 
     #[test]

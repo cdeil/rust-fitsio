@@ -198,6 +198,10 @@ static void signal_handler(int sig);
 #define NET_OOB 1
 #define NET_PEEK 2
 
+/* Maximum allowed http redirection attempts (or recursive
+   calls of http_open_network). */
+#define MAX_HTTP_REDIRECT 10
+
 /* local defines and variables */
 #define MAXLEN 1200
 #define SHORTLEN 100
@@ -242,7 +246,8 @@ static int CreateSocketAddress(struct sockaddr_in *sockaddrPtr,
 			       char *host,int port);
 static int ftp_status(FILE *ftp, char *statusstr);
 static int http_open_network(char *url, FILE **httpfile, char *contentencoding,
-			  int *contentlength);
+			     char *contenttype, 
+			     int *contentlength, int level);
 static int https_open_network(char *filename, curlmembuf* buffer);
 static int ftp_open_network(char *url, FILE **ftpfile, FILE **command, 
 			    int *sock);
@@ -255,8 +260,10 @@ static int encode64(unsigned s_len, char *src, unsigned d_len, char *dst);
 static int ssl_get_with_curl(char *url, curlmembuf* buffer, 
                 char* username, char* password);
 static size_t curlToMemCallback(void *buffer, size_t size, size_t nmemb, void *userp);
-static int curlProgressCallback(void *clientp, double dltotal, double dlnow,
-                           double ultotal, double ulnow);
+#ifdef CFITSIO_HAVE_CURL
+static int curlProgressCallback(void *clientp, curl_off_t dltotal, curl_off_t dlnow,
+                           curl_off_t ultotal, curl_off_t ulnow);
+#endif
 
 /***************************/
 /* Static variables */
@@ -284,7 +291,7 @@ int http_open(char *filename, int rwmode, int *handle)
 {
 
   FILE *httpfile;
-  char contentencoding[SHORTLEN];
+  char contentencoding[SHORTLEN], contenttype[SHORTLEN];
   char errorstr[MAXLEN];
   char recbuf[MAXLEN];
   long len;
@@ -318,8 +325,8 @@ int http_open(char *filename, int rwmode, int *handle)
   
   /* Open the network connection */
 
-  if (http_open_network(filename,&httpfile,contentencoding,
-			       &contentlength)) {
+  if (http_open_network(filename,&httpfile, contentencoding, 
+			contenttype, &contentlength, 0)) {
       alarm(0);
       ffpmsg("Unable to open http file (http_open):");
       ffpmsg(filename);
@@ -342,6 +349,12 @@ int http_open(char *filename, int rwmode, int *handle)
   ungetc(firstchar,httpfile);
   if (!strcmp(contentencoding,"x-gzip") || 
       !strcmp(contentencoding,"x-compress") ||
+      !strcmp(contenttype, "application/x-gzip") ||
+      !strcmp(contenttype, "application/gzip") ||
+      !strcmp(contenttype, "application/gzip-compressed") ||
+      !strcmp(contenttype, "application/gzipped") ||
+      !strcmp(contenttype, "application/x-compress") ||
+      !strcmp(contenttype, "application/x-compressed") ||
       strstr(filename,".gz") || 
       strstr(filename,".Z") ||
       ('\037' == firstchar)) {
@@ -412,9 +425,10 @@ int http_open(char *filename, int rwmode, int *handle)
 int http_compress_open(char *url, int rwmode, int *handle)
 {
   FILE *httpfile;
-  char contentencoding[SHORTLEN];
+  char contentencoding[SHORTLEN], contenttype[SHORTLEN];
   char errorstr[MAXLEN];
   char recbuf[MAXLEN];
+  char *tstEnv=0;
   long len;
   int contentlength;
   int ii, flen, status;
@@ -454,8 +468,8 @@ int http_compress_open(char *url, int rwmode, int *handle)
   
   /* Open the http connectin */
   alarm(net_timeout);
-  if ((status = http_open_network(url,&httpfile,contentencoding,
-			       &contentlength))) {
+  if ((status = http_open_network(url,&httpfile, contentencoding, 
+				  contenttype, &contentlength, 0))) {
     alarm(0);
     ffpmsg("Unable to open http file (http_compress_open)");
     ffpmsg(url);
@@ -464,12 +478,30 @@ int http_compress_open(char *url, int rwmode, int *handle)
 
   closehttpfile++;
 
+  tstEnv = getenv("CFITSIO_DISABLE_COPY_RESTRICT");
+  if (!tstEnv || tstEnv[0] != '1')
+  {
+     if (!check_is_file_fits(httpfile))
+     {
+       ffpmsg("Input file is not a FITS file.  Cannot create output file (http_file_open)");
+       ffpmsg(netoutfile);
+       goto error;
+     }
+  }  
+
+
   /* Better be compressed */
 
   firstchar = fgetc(httpfile);
   ungetc(firstchar,httpfile);
   if (!strcmp(contentencoding,"x-gzip") || 
       !strcmp(contentencoding,"x-compress") ||
+      !strcmp(contenttype, "application/x-gzip") ||
+      !strcmp(contenttype, "application/gzip") ||
+      !strcmp(contenttype, "application/gzip-compressed") ||
+      !strcmp(contenttype, "application/gzipped") ||
+      !strcmp(contenttype, "application/x-compress") ||
+      !strcmp(contenttype, "application/x-compressed") ||
       ('\037' == firstchar)) {
 
     if (*netoutfile == '!')
@@ -571,9 +603,10 @@ int http_compress_open(char *url, int rwmode, int *handle)
 int http_file_open(char *url, int rwmode, int *handle)
 {
   FILE *httpfile;
-  char contentencoding[SHORTLEN];
+  char contentencoding[SHORTLEN], contenttype[SHORTLEN];
   char errorstr[MAXLEN];
   char recbuf[MAXLEN];
+  char *tstEnv=0;
   long len;
   int contentlength;
   int ii, flen, status;
@@ -613,8 +646,8 @@ int http_file_open(char *url, int rwmode, int *handle)
   
   /* Open the network connection */
   alarm(net_timeout);
-  if ((status = http_open_network(url,&httpfile,contentencoding,
-			       &contentlength))) {
+  if ((status = http_open_network(url,&httpfile, contentencoding,
+				  contenttype, &contentlength, 0))) {
     alarm(0);
     ffpmsg("Unable to open http file (http_file_open)");
     ffpmsg(url);
@@ -622,6 +655,17 @@ int http_file_open(char *url, int rwmode, int *handle)
   }
 
   closehttpfile++;
+  
+  tstEnv = getenv("CFITSIO_DISABLE_COPY_RESTRICT");
+  if (!tstEnv || tstEnv[0] != '1')
+  {
+     if (!check_is_file_fits(httpfile))
+     {
+       ffpmsg("Input file is not a FITS file.  Cannot create output file (http_file_open)");
+       ffpmsg(netoutfile);
+       goto error;
+     }
+  }  
 
   if (*netoutfile == '!')
   {
@@ -636,6 +680,12 @@ int http_file_open(char *url, int rwmode, int *handle)
   ungetc(firstchar,httpfile);
   if (!strcmp(contentencoding,"x-gzip") || 
       !strcmp(contentencoding,"x-compress") ||
+      !strcmp(contenttype, "application/x-gzip") ||
+      !strcmp(contenttype, "application/gzip") ||
+      !strcmp(contenttype, "application/gzip-compressed") ||
+      !strcmp(contenttype, "application/gzipped") ||
+      !strcmp(contenttype, "application/x-compress") ||
+      !strcmp(contenttype, "application/x-compressed") ||
       ('\037' == firstchar)) {
 
     /* to make this more cfitsioish we use the file driver calls to create
@@ -743,7 +793,7 @@ int http_file_open(char *url, int rwmode, int *handle)
      it
 */
 static int http_open_network(char *url, FILE **httpfile, char *contentencoding,
-			  int *contentlength)
+			     char *contenttype, int *contentlength, int level)
 {
 
   int status;
@@ -761,7 +811,6 @@ static int http_open_network(char *url, FILE **httpfile, char *contentencoding,
   char turl[MAXLEN];
   char *scratchstr;
   char *scratchstr2;
-  char *saveptr;
   int port;
   float version;
 
@@ -771,15 +820,25 @@ static int http_open_network(char *url, FILE **httpfile, char *contentencoding,
   char pfn[MAXLEN];
   char *proxy; /* URL of the proxy server */
 
+  if (level > MAX_HTTP_REDIRECT) {
+     ffpmsg("Exceeded maximum number of redirects (http_open_network)");
+     return (FILE_NOT_OPENED);
+  }
+  
   /* Parse the URL apart again */
   strcpy(turl,"http://");
   strncat(turl,url,MAXLEN - 8);
   if (NET_ParseUrl(turl,proto,host,&port,fn)) {
-    snprintf(errorstr,MAXLEN,"URL Parse Error (http_open) %s",url);
+    snprintf(errorstr,MAXLEN,"URL Parse Error (http_open_network) %s",url);
     ffpmsg(errorstr);
     return (FILE_NOT_OPENED);
   }
 
+  if (strchr(fn,'\r') != NULL || strchr(fn,'\n') != NULL) {
+     ffpmsg("Invalid characters detected in filename (http_open_network)");
+     return(FILE_NOT_OPENED);
+  }
+  
   /* Do we have a user:password combo ? */
     strcpy(userpass, url);
   if ((scratchstr = strchr(userpass, '@')) != NULL) {
@@ -800,7 +859,7 @@ static int http_open_network(char *url, FILE **httpfile, char *contentencoding,
   /* Connect to the remote host */
   if (proxy) {
     if (NET_ParseUrl(proxy,pproto,phost,&pport,pfn)) {
-      snprintf(errorstr,MAXLEN,"URL Parse Error (http_open) %s",proxy);
+      snprintf(errorstr,MAXLEN,"URL Parse Error (http_open_network) %s",proxy);
       ffpmsg(errorstr);
       return (FILE_NOT_OPENED);
     }
@@ -848,10 +907,10 @@ static int http_open_network(char *url, FILE **httpfile, char *contentencoding,
     strcat(tmpstr,tmpstr1);
   }
 
-/*  snprintf(tmpstr1,SHORTLEN,"User-Agent: HEASARC/CFITSIO/%-8.3f\r\n",ffvers(&version)); */
+/*  snprintf(tmpstr1,SHORTLEN,"User-Agent: HEASARC/CFITSIO/%-8.4f\r\n",ffvers(&version)); */
 
-/*  snprintf(tmpstr1,SHORTLEN,"User-Agent: CFITSIO/HEASARC/%-8.3f\r\n",ffvers(&version)); */
-  snprintf(tmpstr1,SHORTLEN,"User-Agent: FITSIO/HEASARC/%-8.3f\r\n",ffvers(&version)); 
+/*  snprintf(tmpstr1,SHORTLEN,"User-Agent: CFITSIO/HEASARC/%-8.4f\r\n",ffvers(&version)); */
+  snprintf(tmpstr1,SHORTLEN,"User-Agent: FITSIO/HEASARC/%-8.4f\r\n",ffvers(&version)); 
  
   if (strlen(tmpstr) + strlen(tmpstr1) > MAXLEN - 1)
   {
@@ -887,6 +946,7 @@ static int http_open_network(char *url, FILE **httpfile, char *contentencoding,
 
   *contentlength = 0;
   contentencoding[0] = '\0';
+  contenttype[0] = '\0';
 
   /* Our choices are 200, ok, 302, temporary redirect, or 301 perm redirect */
   sscanf(recbuf,"%s %d",tmpstr,&status);
@@ -937,8 +997,10 @@ static int http_open_network(char *url, FILE **httpfile, char *contentencoding,
              *httpfile=0;
 
              /* note the recursive call to itself */
+             level++;
 	     return 
-	        http_open_network(turl,httpfile,contentencoding,contentlength);
+	       http_open_network(turl,httpfile, contentencoding, 
+				 contenttype, contentlength, level);
           }
 
           /* It was not a HTTP to HTTP redirection, so see if it HTTP to FTP */
@@ -1030,6 +1092,23 @@ static int http_open_network(char *url, FILE **httpfile, char *contentencoding,
 	strcpy(contentencoding,scratchstr);
       }
     }
+
+    /* Did we get the content-type header ? */
+    if (!strcmp(tmpstr,"Content-Type:")) {
+      if (NULL != (scratchstr = strstr(recbuf,":"))) {
+	/* Found the : */
+	scratchstr++; /* skip the : */
+	scratchstr++; /* skip the extra space */
+        if (strlen(scratchstr) > SHORTLEN-1) 
+        {
+           ffpmsg("Error: content-type string too long (http_open_network)");
+           fclose(*httpfile);
+           *httpfile=0;
+           return URL_PARSE_ERROR;
+        }
+	strcpy(contenttype,scratchstr);
+      }
+    }
   }
   
   /* we're done, so return */
@@ -1089,13 +1168,33 @@ int https_open(char *filename, int rwmode, int *handle)
      return (FILE_NOT_OPENED);
   }
   
-  if (inmem.size % 2880)
-  {
-     snprintf(errStr,MAXLEN,"Content-Length not a multiple of 2880 (https_open) %u",
-         inmem.size);
-     ffpmsg(errStr);
+  /* Check for gzip magic number */
+  if (inmem.size >= 2 &&
+      (unsigned char) inmem.memory[0] == 0x1f && 
+      (unsigned char) inmem.memory[1] == 0x8b) {
+    LONGLONG fitsfilesize = 0;
+    
+    /* Uncompress from memory to memfile */
+    status = mem_zuncompress_and_write(*handle, inmem.memory, inmem.size);
+    mem_size(*handle, &fitsfilesize);
+
+    if ((fitsfilesize > 0) && (fitsfilesize % 2880)) {
+      snprintf(errStr,MAXLEN,"Uncompressed file length not a multiple of 2880 (https_open) %lld",
+	       fitsfilesize);
+      ffpmsg(errStr);
+    }
+
+  } else {
+
+    if (inmem.size % 2880) {
+      snprintf(errStr,MAXLEN,"Content-Length not a multiple of 2880 (https_open) %zu",
+	       inmem.size);
+      ffpmsg(errStr);
+    }
+
+    /* Straight copy of data */
+    status = mem_write(*handle, inmem.memory, inmem.size);
   }
-  status = mem_write(*handle, inmem.memory, inmem.size);
   if (status)
   {
      ffpmsg("Error copying https file into memory (https_open)");
@@ -1113,7 +1212,7 @@ int https_open(char *filename, int rwmode, int *handle)
 int https_file_open(char *filename, int rwmode, int *handle)
 {
   int ii, flen;
-  char errStr[MAXLEN];
+  char errStr[MAXLEN], *tstEnv=0;
   curlmembuf inmem;
   
   /* Check if output file is actually a memory file */
@@ -1157,6 +1256,18 @@ int https_file_open(char *filename, int rwmode, int *handle)
   alarm(0);
   signal(SIGALRM, SIG_DFL);
   
+  tstEnv = getenv("CFITSIO_DISABLE_COPY_RESTRICT");
+  if (!tstEnv || tstEnv[0] != '1')
+  {
+     if (!check_is_mem_fits(inmem.memory, inmem.size))
+     {
+        ffpmsg("Input file is not a FITS file.  Cannot create output file (https_file_open)");
+        ffpmsg(netoutfile);
+        free(inmem.memory);
+        return (FILE_NOT_OPENED);
+     }
+  }
+
   if (*netoutfile == '!')
   {
      /* user wants to clobber disk file, if it already exists */
@@ -1178,7 +1289,7 @@ int https_file_open(char *filename, int rwmode, int *handle)
   if (inmem.size % 2880)
   {
     snprintf(errStr, MAXLEN,
-	    "Content-Length not a multiple of 2880 (https_file_open) %d",
+	    "Content-Length not a multiple of 2880 (https_file_open) %zu",
 	    inmem.size);
     ffpmsg(errStr);
   }
@@ -1225,8 +1336,9 @@ size_t curlToMemCallback(void *buffer, size_t size, size_t nmemb, void *userp)
 
 /*--------------------------------------------------------------------------*/
 /* Callback function for displaying status bar during download */
-int curlProgressCallback(void *clientp, double dltotal, double dlnow,
-      double ultotal, double ulnow)
+#ifdef CFITSIO_HAVE_CURL
+int curlProgressCallback(void *clientp, curl_off_t dltotal, curl_off_t dlnow,
+      curl_off_t ultotal, curl_off_t ulnow)
 {
    int i, fullBar = 50, nToDisplay = 0;
    int percent = 0;
@@ -1238,7 +1350,7 @@ int curlProgressCallback(void *clientp, double dltotal, double dlnow,
    /* isFirst is true the very first time this is entered. Afterwards it
       should get reset to true when isComplete is first detected to have 
       toggled from true to false. */
-   if (dltotal == 0.0)
+   if (dltotal == 0)
    {
       if (isComplete)
          isFirst = 1;
@@ -1246,7 +1358,7 @@ int curlProgressCallback(void *clientp, double dltotal, double dlnow,
       return 0;
    }
 
-   fracCompleted = dlnow/dltotal;
+   fracCompleted = (double)dlnow/(double)dltotal;
    percent = (int)ceil(fracCompleted*100.0 - 0.5);
    if (isComplete && percent < 100)
       isFirst = 1;
@@ -1281,6 +1393,7 @@ int curlProgressCallback(void *clientp, double dltotal, double dlnow,
    }
    return 0;
 }
+#endif
 
 /*--------------------------------------------------------------------------*/
 int https_open_network(char *filename, curlmembuf* buffer)
@@ -1389,7 +1502,7 @@ int ftps_open(char *filename, int rwmode, int *handle)
      firstByte = (unsigned char)inmem.memory[0];
      secondByte = (unsigned char)inmem.memory[1];
   }
-  if (firstByte == 0x1f && secondByte == 0x8b || 
+  if ((firstByte == 0x1f && secondByte == 0x8b) || 
         strstr(localFilename,".Z"))
   {
 #ifdef HAVE_FMEMOPEN
@@ -1415,7 +1528,7 @@ int ftps_open(char *filename, int rwmode, int *handle)
   {
      if (inmem.size % 2880)
      {
-        snprintf(errStr,MAXLEN,"Content-Length not a multiple of 2880 (ftps_open) %u",
+        snprintf(errStr,MAXLEN,"Content-Length not a multiple of 2880 (ftps_open) %zu",
             inmem.size);
         ffpmsg(errStr);
      }
@@ -1437,7 +1550,7 @@ int ftps_open(char *filename, int rwmode, int *handle)
 int ftps_file_open(char *filename, int rwmode, int *handle)
 {
   int ii, flen, status=0;
-  char errStr[MAXLEN];
+  char errStr[MAXLEN], *tstEnv=0;
   char localFilename[MAXLEN]; /* may have .gz or .Z appended */
   unsigned char firstByte=0,secondByte=0;
   curlmembuf inmem;
@@ -1493,6 +1606,18 @@ int ftps_file_open(char *filename, int rwmode, int *handle)
      return (FILE_NOT_OPENED);
   }
   
+  tstEnv = getenv("CFITSIO_DISABLE_COPY_RESTRICT");
+  if (!tstEnv || tstEnv[0] != '1')
+  {
+     if (!check_is_mem_fits(inmem.memory, inmem.size))
+     {
+        ffpmsg("Input file is not a FITS file.  Cannot create output file (ftps_file_open)");
+        ffpmsg(netoutfile);
+        free(inmem.memory);
+        return (FILE_NOT_OPENED);
+     }
+  }
+
   if (strcmp(localFilename, filename))
   {
      /* ftps_open_network has already checked that this is safe to
@@ -1567,7 +1692,7 @@ int ftps_file_open(char *filename, int rwmode, int *handle)
      if (inmem.size % 2880)
      {
        snprintf(errStr, MAXLEN,
-	       "Content-Length not a multiple of 2880 (ftps_file_open) %d",
+	       "Content-Length not a multiple of 2880 (ftps_file_open) %zu",
 	       inmem.size);
        ffpmsg(errStr);
      }
@@ -1593,11 +1718,10 @@ int ftps_file_open(char *filename, int rwmode, int *handle)
 int ftps_compress_open(char *filename, int rwmode, int *handle)
 {
    int ii, flen, status=0;
-  char errStr[MAXLEN];
+  char errStr[MAXLEN], *tstEnv=0;
   char localFilename[MAXLEN]; /* may have .gz or .Z appended */
   unsigned char firstByte=0,secondByte=0;
   curlmembuf inmem;
-  FILE *compressedInFile=0;
   
   /* don't do r/w files */
   if (rwmode != 0) {
@@ -1655,6 +1779,18 @@ int ftps_compress_open(char *filename, int rwmode, int *handle)
   if ((firstByte == 0x1f && secondByte == 0x8b) || 
         strstr(localFilename,".gz") || strstr(localFilename,".Z"))
   {
+     tstEnv = getenv("CFITSIO_DISABLE_COPY_RESTRICT");
+     if (!tstEnv || tstEnv[0] != '1')
+     {
+        if (!check_is_mem_fits(inmem.memory, inmem.size))
+        {
+           ffpmsg("Input file is not a FITS file.  Cannot create output file (ftps_compress_open)");
+           ffpmsg(netoutfile);
+           free(inmem.memory);
+           return (FILE_NOT_OPENED);
+        }
+     }
+     
      if (*netoutfile == '!')
      {
         /* user wants to clobber disk file, if it already exists */
@@ -1783,7 +1919,7 @@ int ftps_open_network(char *filename, curlmembuf* buffer)
      username = "anonymous";
   if (!password || strlen(password)==0)
   {
-     snprintf(agentStr,SHORTLEN,"User-Agent: FITSIO/HEASARC/%-8.3f",ffvers(&version));
+     snprintf(agentStr,SHORTLEN,"User-Agent: FITSIO/HEASARC/%-8.4f",ffvers(&version));
      password = agentStr;
   }
   
@@ -1870,7 +2006,7 @@ int ssl_get_with_curl(char *url, curlmembuf* buffer, char* username,
   
   curl_easy_setopt(curl, CURLOPT_VERBOSE, (long)curl_verbose);
   curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, curlToMemCallback);
-  snprintf(agentStr,MAXLEN,"User-Agent: FITSIO/HEASARC/%-8.3f",ffvers(&version)); 
+  snprintf(agentStr,MAXLEN,"FITSIO/HEASARC/%-8.4f",ffvers(&version)); 
   curl_easy_setopt(curl, CURLOPT_USERAGENT,agentStr);
   
   buffer->memory = 0; /* malloc/realloc will grow this in the callback function */
@@ -1889,7 +2025,7 @@ int ssl_get_with_curl(char *url, curlmembuf* buffer, char* username,
   strcpy(tmpUrl, url);
   if (show_fits_download_progress)
   {
-     curl_easy_setopt(curl, CURLOPT_PROGRESSFUNCTION, curlProgressCallback);
+     curl_easy_setopt(curl, CURLOPT_XFERINFOFUNCTION, curlProgressCallback);
      curl_easy_setopt(curl, CURLOPT_PROGRESSDATA, tmpUrl);
      curl_easy_setopt(curl, CURLOPT_NOPROGRESS, 0L);
   }
@@ -2207,6 +2343,7 @@ int ftp_file_open(char *url, int rwmode, int *handle)
   FILE *command;
   char errorstr[MAXLEN];
   char recbuf[MAXLEN];
+  char *tstEnv=0;
   long len;
   int sock;
   int ii, flen, status;
@@ -2259,6 +2396,17 @@ int ftp_file_open(char *url, int rwmode, int *handle)
   }
   closeftpfile++;
   closecommandfile++;
+
+  tstEnv = getenv("CFITSIO_DISABLE_COPY_RESTRICT");
+  if (!tstEnv || tstEnv[0] != '1')
+  {
+     if (!check_is_file_fits(ftpfile))
+     {
+       ffpmsg("Input file is not a FITS file.  Cannot create output file (ftp_file_open)");
+       ffpmsg(netoutfile);
+       goto error;
+     }
+  }  
 
   if (*netoutfile == '!')
   {
@@ -2378,6 +2526,7 @@ int ftp_compress_open(char *url, int rwmode, int *handle)
   FILE *command;
   char errorstr[MAXLEN];
   char recbuf[MAXLEN];
+  char *tstEnv=0;
   long len;
   int ii, flen, status;
   int sock;
@@ -2429,6 +2578,17 @@ int ftp_compress_open(char *url, int rwmode, int *handle)
   }
   closeftpfile++;
   closecommandfile++;
+
+  tstEnv = getenv("CFITSIO_DISABLE_COPY_RESTRICT");
+  if (!tstEnv || tstEnv[0] != '1')
+  {
+     if (!check_is_file_fits(ftpfile))
+     {
+       ffpmsg("Input file is not a FITS file.  Cannot create output file (ftp_compress_open)");
+       ffpmsg(netoutfile);
+       goto error;
+     }
+  }  
 
   /* Now, what do we do with the file */
   firstchar = fgetc(ftpfile);
@@ -2561,8 +2721,10 @@ static int ftp_open_network(char *filename, FILE **ftpfile, FILE **command, int 
   char *newfn;
   char *passive;
   char *tstr;
+  #ifdef _REENTRANT
   char *saveptr;
-  char ip[SHORTLEN];
+  #endif
+  char ip[MAXLEN];
   char turl[MAXLEN];
   int port;
   int ii,tryingtologin = 1;
@@ -2585,7 +2747,7 @@ static int ftp_open_network(char *filename, FILE **ftpfile, FILE **command, int 
   port = 21;
   /* We might have a user name.  If not, set defaults for username and password */
   username = "anonymous";
-  snprintf(agentStr,SHORTLEN,"User-Agent: FITSIO/HEASARC/%-8.3f",ffvers(&version));
+  snprintf(agentStr,SHORTLEN,"User-Agent: FITSIO/HEASARC/%-8.4f",ffvers(&version));
   password = agentStr;
   /* is there an @ sign */
   if (NULL != (newhost = strrchr(host,'@'))) {
@@ -2843,8 +3005,10 @@ int ftp_file_exist(char *filename)
   char *newfn;
   char *passive;
   char *tstr;
+  #ifdef _REENTRANT
   char *saveptr;
-  char ip[SHORTLEN];
+  #endif
+  char ip[MAXLEN];
   char turl[MAXLEN];
   int port;
   int ii, tryingtologin = 1;
@@ -3236,6 +3400,7 @@ static int NET_ParseUrl(const char *url, char *proto, char *host, int *port,
   char *ptrstr;
   char *thost;
   int isftp = 0;
+  size_t icount;
 
   /* figure out if there is a http: or  ftp: */
 
@@ -3298,19 +3463,21 @@ static int NET_ParseUrl(const char *url, char *proto, char *host, int *port,
     if ((thost = strchr(urlcopy, '@')) != NULL)
       urlcopy = thost+1;
 
-    if (strlen(urlcopy) > SHORTLEN-1)
+    thost = urlcopy;
+    icount=0;
+    while (*urlcopy != '/' && *urlcopy != ':' && *urlcopy) {
+      urlcopy++;
+      icount++;
+    }
+    if (icount > SHORTLEN-1)
     {
        free(urlcopyorig);
        return 1;
     }
-    strcpy(host,urlcopy);
-    thost = host;
-    while (*urlcopy != '/' && *urlcopy != ':' && *urlcopy) {
-      thost++;
-      urlcopy++;
-    }
+    strncpy(host,thost,icount);
+    host[icount] = '\0';
+    
     /* we should either be at the end of the string, have a /, or have a : */
-    *thost = '\0';
     if (*urlcopy == ':') {
       /* follows a port number */
       urlcopy++;
@@ -3319,18 +3486,20 @@ static int NET_ParseUrl(const char *url, char *proto, char *host, int *port,
     }
   } else {
     /* do this for ftp */
-    if (strlen(urlcopy) > SHORTLEN-1)
+    
+    thost = urlcopy;
+    icount = 0;
+    while (*urlcopy != '/' && *urlcopy) {
+      urlcopy++;
+      icount++;
+    }
+    if (icount > SHORTLEN-1)
     {
        free(urlcopyorig);
        return 1;
     }
-    strcpy(host,urlcopy);
-    thost = host;
-    while (*urlcopy != '/' && *urlcopy) {
-      thost++;
-      urlcopy++; 
-    }
-    *thost = '\0';
+    strncpy(host,thost,icount);
+    host[icount] = '\0';
     /* Now, we should either be at the end of the string, or have a / */
     
   }
@@ -3357,7 +3526,7 @@ int http_checkfile (char *urltype, char *infile, char *outfile1)
 
   char newinfile[MAXLEN];
   FILE *httpfile=0;
-  char contentencoding[MAXLEN];
+  char contentencoding[MAXLEN], contenttype[MAXLEN];
   int contentlength;
   int foundfile = 0;
   int status=0;
@@ -3411,8 +3580,8 @@ int http_checkfile (char *urltype, char *infile, char *outfile1)
     strcpy(newinfile,infile);
     strcat(newinfile,".gz");
 
-    status = http_open_network(newinfile,&httpfile,contentencoding,
-			   &contentlength);
+    status = http_open_network(newinfile,&httpfile, contentencoding,
+			       contenttype, &contentlength, 0);
     if (!status) {
       if (!strcmp(contentencoding, "ftp://")) {
           /* this is a signal from http_open_network that indicates that */
@@ -3485,8 +3654,8 @@ int http_checkfile (char *urltype, char *infile, char *outfile1)
     }  
     strcpy(newinfile,infile);
     strcat(newinfile,".Z");
-    if (!http_open_network(newinfile,&httpfile,contentencoding,
-			   &contentlength)) {
+    if (!http_open_network(newinfile,&httpfile, contentencoding,
+			   contenttype, &contentlength, 0)) {
 
       if (!strcmp(contentencoding, "ftp://")) {
           /* this is a signal from http_open_network that indicates that */
@@ -3542,8 +3711,8 @@ int http_checkfile (char *urltype, char *infile, char *outfile1)
     /* look for the base file.name */
       
     strcpy(newinfile,infile);
-    if (!http_open_network(newinfile,&httpfile,contentencoding,
-			   &contentlength)) {
+    if (!http_open_network(newinfile,&httpfile, contentencoding,
+			   contenttype, &contentlength, 0)) {
 
       if (!strcmp(contentencoding, "ftp://")) {
           /* this is a signal from http_open_network that indicates that */
@@ -3695,9 +3864,6 @@ int ftps_checkfile (char *urltype, char *infile, char *outfile1)
 int ftp_checkfile (char *urltype, char *infile, char *outfile1)
 {
   char newinfile[MAXLEN];
-  FILE *ftpfile;
-  FILE *command;
-  int sock;
   int foundfile = 0;
   int status=0;
 
@@ -4407,7 +4573,7 @@ static int encode64(unsigned s_len, char *src, unsigned d_len, char *dst) {
 
 
   for (triad = 0; triad < s_len; triad += 3) {
-    unsigned long int sr;
+    unsigned long int sr = 0;
     unsigned byte;
 
     for (byte = 0; (byte<3) && (triad+byte<s_len); ++byte) {

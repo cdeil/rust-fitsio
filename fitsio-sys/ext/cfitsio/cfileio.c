@@ -10,11 +10,13 @@
 #include <ctype.h>
 #include <errno.h>
 #include <stddef.h>  /* apparently needed to define size_t */
-#include "fitsio2.h"
-#include "group.h"
+#include <limits.h>
 #ifdef CFITSIO_HAVE_CURL
   #include <curl/curl.h>
 #endif
+#undef TBYTE
+#include "fitsio2.h"
+#include "group.h"
 
 #define MAX_PREFIX_LEN 20  /* max length of file type prefix (e.g. 'http://') */
 #define MAX_DRIVERS 31     /* max number of file I/O drivers */
@@ -55,6 +57,9 @@ static int find_paren(char **string);
 static int find_bracket(char **string);
 static int find_curlybracket(char **string);
 static int standardize_path(char *fullpath, int *status);
+static int normalize_path(char *fullpath, int* status);
+static int exclude_path(char *testpath);
+static char* skip_host_string(char *testpath);
 int comma2semicolon(char *string);
 
 #ifdef _REENTRANT
@@ -296,6 +301,7 @@ int ffomem(fitsfile **fptr,      /* O - FITS file pointer                   */
 
         ffclos(*fptr, status);
         *fptr = 0;              /* return null file pointer */
+        return(*status);
     }
 
     /* ---------------------------------------------------------- */
@@ -418,7 +424,9 @@ int ffeopn(fitsfile **fptr,      /* O - FITS file pointer                   */
 {
     int hdunum, naxis = 0, thdutype, gotext=0;
     char *ext, *textlist;
+    #ifdef _REENTRANT
     char *saveptr;
+    #endif
   
     if (*status > 0)
         return(*status);
@@ -569,16 +577,18 @@ int ffopen(fitsfile **fptr,      /* O - FITS file pointer                   */
     char extname[FLEN_VALUE], rowfilter[FLEN_FILENAME], tblname[FLEN_VALUE];
     char imagecolname[FLEN_VALUE], rowexpress[FLEN_FILENAME];
     char binspec[FLEN_FILENAME], colspec[FLEN_FILENAME], pixfilter[FLEN_FILENAME];
-    char histfilename[FLEN_FILENAME];
+    char histfilename[FLEN_FILENAME], testpath[FLEN_FILENAME];
     char filtfilename[FLEN_FILENAME], compspec[FLEN_FILENAME];
     char wtcol[FLEN_VALUE];
     char minname[4][FLEN_VALUE], maxname[4][FLEN_VALUE];
     char binname[4][FLEN_VALUE];
 
-    char *url;
+    char *url, *tstEnv=0, *pathstart=0;
     double minin[4], maxin[4], binsizein[4], weight;
     int imagetype, naxis = 1, haxis, recip;
+    long *naxes=0;
     int skip_null = 0, skip_image = 0, skip_table = 0, open_disk_file = 0;
+    int no_primary_data = 0, groupval=0;
     char colname[4][FLEN_VALUE];
     char errmsg[FLEN_ERRMSG];
     char *hdtype[3] = {"IMAGE", "TABLE", "BINTABLE"};
@@ -673,6 +683,35 @@ int ffopen(fitsfile **fptr,      /* O - FITS file pointer                   */
         /* call the newer version of this parsing routine that supports 'compspec' */
         ffifile2(url, urltype, infile, outfile, extspec,
               rowfilter, binspec, colspec, pixfilter, compspec, status);
+        tstEnv = getenv("CFITSIO_DISABLE_COPY_RESTRICT");
+        if (!tstEnv || tstEnv[0] != '1')
+        {
+           if (strlen(infile) && strlen(outfile))
+           {
+              pathstart = strncmp(urltype,"file",4) ?
+                      skip_host_string(infile) : infile;
+              strcpy(testpath,pathstart);
+              if (normalize_path(testpath,status))
+              {
+                 ffpmsg("Unable to normalize input file path (ffopen)");
+                 ffpmsg(testpath);
+                 return(*status);
+              }
+              if (exclude_path(testpath))
+              {
+                 ffpmsg("Attempting to access an invalid directory (ffopen)");
+                 ffpmsg(testpath);
+                 *status = FILE_NOT_OPENED;
+                 return(*status);
+              }
+           }
+           if (!strncmp(urltype,"rawfile",7) && !strncmp(outfile,"root:",5))
+           {
+              ffpmsg("The copying of a raw binary file to the root driver has been disabled.");
+              *status = FILE_NOT_OPENED;
+              return (*status);
+           }
+        }
     }
     
     if (*status > 0)
@@ -1022,8 +1061,31 @@ move2hdu:
       if (hdunum == 1) {
 
         fits_get_img_dim(*fptr, &naxis, status);
+        if (naxis) {
+           naxes = (long *)malloc(naxis*sizeof(long));
+           fits_get_img_size(*fptr, naxis, naxes, status);
+           for (ii = 0; ii < naxis; ii++)
+           {
+              if (naxes[ii] == 0)
+              {
+                 if (ii == 0)
+                 {
+                   /* NAXIS1=0 could be a random group indicator */
+                   tstatus = 0;
+                   ffmaky(*fptr, 2, status);
+                   if (ffgkyl(*fptr, "GROUPS", &groupval, 0, &tstatus))
+                      no_primary_data = 1;  /* GROUPS keyword not found */
+                 }
+                 else
+                    no_primary_data = 1;
+              }
+           }
+           free(naxes);
+        }
+        else
+           no_primary_data = 1;
 
-        if (naxis == 0 || skip_image) /* skip primary array */
+        if (no_primary_data == 1 || skip_image) /* skip primary array */
         {
           while(1) 
           {
@@ -1306,6 +1368,7 @@ move2hdu:
  
     if (*binspec)
     {
+       char **exprs = 0;
        if (*histfilename  && !(*pixfilter) )
            strcpy(outfile, histfilename); /* the original outfile name */
        else
@@ -1313,16 +1376,20 @@ move2hdu:
                                          /* if not already copied the file */ 
 
        /* parse the binning specifier into individual parameters */
-       ffbins(binspec, &imagetype, &haxis, colname, 
-                          minin, maxin, binsizein, 
-                          minname, maxname, binname,
-                          &weight, wtcol, &recip, status);
-
+       ffbinse(binspec, &imagetype, &haxis, colname, 
+	       minin, maxin, binsizein, 
+	       minname, maxname, binname,
+	       &weight, wtcol, &recip, &(exprs), status);
+       
        /* Create the histogram primary array and open it as the current fptr */
        /* This will close the table that was used to create the histogram. */
-       ffhist2(fptr, outfile, imagetype, haxis, colname, minin, maxin,
-              binsizein, minname, maxname, binname,
-              weight, wtcol, recip, rowselect, status);
+       ffhist2e(fptr, outfile, imagetype, haxis, 
+		colname, exprs, minin, maxin, binsizein, 
+		minname, maxname, binname,
+		weight, wtcol, (exprs?exprs[4]:0),
+		recip, rowselect, status);
+
+       if (exprs) free(exprs);
 
        if (rowselect)
           free(rowselect);
@@ -1498,8 +1565,6 @@ int fits_already_open(fitsfile **fptr, /* I/O - FITS file pointer       */
     char oldextspec[FLEN_FILENAME], oldoutfile[FLEN_FILENAME];
     char oldrowfilter[FLEN_FILENAME];
     char oldbinspec[FLEN_FILENAME], oldcolspec[FLEN_FILENAME];
-    char cwd[FLEN_FILENAME];
-    char tmpStr[FLEN_FILENAME];
     char tmpinfile[FLEN_FILENAME]; 
     
     *isopen = 0;
@@ -1662,6 +1727,52 @@ int fits_already_open(fitsfile **fptr, /* I/O - FITS file pointer       */
     return(*status);
 }
 /*--------------------------------------------------------------------------*/
+int check_is_file_fits(FILE* fp)
+{
+   char buf[1000];
+   size_t nread=0;
+   
+   nread = fread(buf,1,1000,fp);
+   rewind(fp);
+   if (!nread)
+      return 0;
+   
+   return (check_is_mem_fits(buf, nread));
+}
+/*--------------------------------------------------------------------------*/
+int check_is_mem_fits(char *inputmem, size_t len)
+{
+  int isFits = 0;
+  
+  /* Check for gzip magic number */
+  if (len >= 2 &&
+      (unsigned char) inputmem[0] == 0x1f && 
+      (unsigned char) inputmem[1] == 0x8b) {
+     /* Just need to uncompress the beginning portion of the
+        file to test for FITS.  So just pass a small buffer
+        that won't be reallocated by uncompress2mem_from_mem.*/
+     size_t nBuff=100, nUncomp=0; 
+     int status=0;  
+     char *tstFits = (char*)malloc(nBuff+1);
+     /* This will return a bad status if all of inputmem buffer
+        can't be uncompressed into tstFits, but we don't care. */
+     uncompress2mem_from_mem(inputmem,len,&tstFits,
+        &nBuff, NULL, &nUncomp, &status);
+     tstFits[nUncomp] = 0;
+     if (strlen(tstFits) >= 6 && !strncmp(tstFits,"SIMPLE",6))
+        isFits=1;     
+     free(tstFits);
+  }
+  else
+  {
+     if (len >= 6 && !strncmp(inputmem,"SIMPLE",6))
+        isFits=1;
+  }
+  
+   return isFits;
+}
+
+/*--------------------------------------------------------------------------*/
 int standardize_path(char *fullpath, int* status)
 {
    /* Utility function for common operation in fits_already_open 
@@ -1690,6 +1801,98 @@ int standardize_path(char *fullpath, int* status)
    return (*status);
 }
 /*--------------------------------------------------------------------------*/
+int normalize_path(char *fullpath, int* status)
+{
+   /* This differs from the standardize_path utility function in that this is
+     intended to perform '/./' and '/../' conversion for both absolute and relative
+     input paths. standardize_path only operates on relative input paths. */
+   char tmpPath[FLEN_FILENAME];
+   char cwd [FLEN_FILENAME];
+   
+   /* Not handling '~' in here */
+   if (fullpath[0] == '~')
+      return *status;
+    
+   if (fullpath[0] != '/')
+   {
+      fits_get_cwd(cwd,status);
+      if (strlen(cwd) + strlen(fullpath) + 1 > FLEN_FILENAME-1) {
+	    ffpmsg("File name is too long. (normalize_path)");
+            return(*status = FILE_NOT_OPENED);
+      }
+      strcat(cwd,"/");
+      strcat(cwd,fullpath);
+      fits_clean_url(cwd,fullpath,status);
+   }
+   else
+   {
+      fits_clean_url(fullpath,tmpPath,status);
+      strcpy(fullpath, tmpPath);
+   }
+      
+   return (*status);
+}
+
+/*--------------------------------------------------------------------------*/
+int exclude_path(char *testpath)
+{
+   const int NEXCLUDE=2;
+   const char *excludeStrs[]={"/etc/","/var/"};
+   const char updir[]="..";
+   int i, exclude=0;
+   
+   if (testpath[0] == '~')
+   {
+      /* For home directory '~' paths, will forbid a combination
+         of '..' and an appearance of the excludeStrs anywhere in
+         the testpath.  */
+      if (strstr(testpath,updir))
+      {
+         for (i=0; i<NEXCLUDE && !exclude; ++i)
+            if (strstr(testpath,excludeStrs[i]))
+               exclude = 1;
+      }
+   }
+   else
+   {
+      for (i=0; i<NEXCLUDE && !exclude; ++i)
+         exclude = !strncmp(testpath, excludeStrs[i], strlen(excludeStrs[i]));
+   }
+   return exclude;
+}
+/*--------------------------------------------------------------------------*/
+char* skip_host_string(char *testpath)
+{
+   char *p=0, *pslash=0;
+   
+   if (strlen(testpath) < 2 || testpath[0] == '~' || testpath[0] == '/' )
+      return testpath;
+
+   pslash = strchr(testpath, '/');
+   if (!pslash)
+      return testpath;
+   
+   /* don't treat ./ or ../ as a host string */
+   if (!strncmp(testpath,"./",2) || !strncmp(testpath,"../",3))
+      return testpath;
+   
+   /* any ':' assume is part of host */
+   p = strchr(testpath,':');
+   if (p && p < pslash)
+      return pslash;   
+      
+   p = strchr(testpath, '.');
+   /* If testpath starts with a '.', look for a second '.' before the '/'. */  
+   if (p == testpath)
+      p = strchr(testpath+1,'.');
+      
+   if (!p || pslash < p)
+      return testpath;
+   
+   /* assume everything before the first slash is a host name.*/
+   return pslash; 
+}
+/*--------------------------------------------------------------------------*/
 int fits_is_this_a_copy(char *urltype) /* I - type of file */
 /*
   specialized routine that returns 1 if the file is known to be a temporary
@@ -1708,7 +1911,7 @@ int fits_is_this_a_copy(char *urltype) /* I - type of file */
      iscopy = 1;    /* copied file using ftp protocol */
   else if (!strncmp(urltype, "gsiftp", 6) )
      iscopy = 1;    /* copied file using gsiftp protocol */
-  else if (!strncpy(urltype, "stdin", 5) )
+  else if (!strncmp(urltype, "stdin", 5) )
      iscopy = 1;    /* piped stdin has been copied to memory */
   else
      iscopy = 0;    /* file is not known to be a copy */
@@ -1736,6 +1939,38 @@ static int find_quote(char **string)
     }
     return(1);  /* opps, didn't find the closing character */
 }
+
+/*--------------------------------------------------------------------------*/
+char *fits_find_match_delim(char *string, char delim)
+/*
+  Find matching delimiter, respecting quoting and (potentially nested) parentheses
+  
+  char *string - null-terminated string to be searched for delimiter
+  char delim - single delimiter to search for (one of '")]} )
+
+  returns: pointer to character after delimiter, or 0 if not found
+*/
+{
+  char *tstr = string;
+  int retval = 0;
+
+  if (!string) return 0;
+  switch (delim) {
+  case '\'': retval = find_quote(&tstr); break;
+  case '"':  retval = find_doublequote(&tstr); break;
+  case '}':  retval = find_curlybracket(&tstr); break;
+  case ']':  retval = find_bracket(&tstr); break;
+  case ')':  retval = find_paren(&tstr); break;
+  default: return 0; /* Invalid delimeter, return failure */
+  }
+
+  /* Delimeter not found, return failure */
+  if (retval) return 0;
+
+  /* Delimeter was found, return next position */
+  return (tstr);
+}
+
 /*--------------------------------------------------------------------------*/
 static int find_doublequote(char **string)
 
@@ -2081,9 +2316,11 @@ int ffedit_columns(
 	       Note no leading '#'
 	    */
 	    } else if (clause1[0] && clause1[0] != '#' &&
-		ffgcno(*fptr, CASEINSEN, clause1, &colnum, status) <= 0)
+		       ((ffgcno(*fptr, CASEINSEN, clause1, &colnum, status) <= 0) ||
+			*status == COL_NOT_UNIQUE))
             {
                 /* a column with this name exists, so try to delete it */
+	        *status = 0; /* Clear potential status=COL_NOT_UNIQUE */
                 if (ffdcol(*fptr, colnum, status) > 0)
                 {
                     ffpmsg("failed to delete column in input file:");
@@ -2278,6 +2515,7 @@ int ffedit_columns(
                       ffpmsg("error: column name is too long (ffedit_columns):");
                       if( file_expr ) free( file_expr );
 		      if (clause) free(clause);
+                      if (colindex) free(colindex);
                       free(tstbuff);
                       *status=URL_PARSE_ERROR;
 		      return (*status);
@@ -2301,7 +2539,7 @@ int ffedit_columns(
 
               /* look for matching column */
               ffgcno(*fptr, CASEINSEN, colname, &testnum, status);
-
+	      
               while (*status == COL_NOT_UNIQUE) 
               {
                  /* the column name contained wild cards, and it */
@@ -2381,6 +2619,7 @@ int ffedit_columns(
                       ffpmsg("error: column name syntax is too long (ffedit_columns):");
                       if( file_expr ) free( file_expr );
 		      if (clause) free(clause);
+                      if (colindex) free(colindex);
                       free(tstbuff);
                       *status=URL_PARSE_ERROR;
 		      return (*status);
@@ -3216,15 +3455,15 @@ int fits_copy_image_section(
     /* get the size of the input image */
     fits_get_img_type(fptr, &bitpix, status);
     fits_get_img_dim(fptr, &naxis, status);
-    if (fits_get_img_size(fptr, naxis, naxes, status) > 0)
-        return(*status);
-
     if (naxis < 1 || naxis > 4)
     {
         ffpmsg(
         "Input image either had NAXIS = 0 (NULL image) or has > 4 dimensions");
         return(*status = BAD_NAXIS);
     }
+
+    if (fits_get_img_size(fptr, naxis, naxes, status) > 0)
+        return(*status);
 
     /* create output image with same size and type as the input image */
     /*  Will update the size later */
@@ -3279,11 +3518,15 @@ int fits_copy_image_section(
        lpixels[ii] = smax;
        incs[ii] = sinc;
 
-       if (smin <= smax)
-           outnaxes[ii] = (smax - smin + sinc) / sinc;
-       else
-           outnaxes[ii] = (smin - smax + sinc) / sinc;
-
+       LONGLONG lllength = labs(smax - smin)/sinc + 1;
+       if (lllength > LONG_MAX)
+       {
+          ffpmsg("image range exceeds LONG_MAX limit");
+          ffpmsg(expr);
+          return(*status = NUM_OVERFLOW);          
+       }
+       outnaxes[ii] = (long)lllength;
+       
        /* modify the NAXISn keyword */
        fits_make_keyn("NAXIS", ii + 1, keyname, status);
        fits_modify_key_lng(newptr, keyname, outnaxes[ii], NULL, status);
@@ -3404,27 +3647,15 @@ int fits_copy_image_section(
 
     minrow = fpixels[1];
     maxrow = lpixels[1];
-    if (minrow > maxrow) {
-        nrowiter = (minrow - maxrow + incs[1]) / incs[1];
-    } else {
-        nrowiter = (maxrow - minrow + incs[1]) / incs[1];
-    }
+    nrowiter = labs(maxrow - minrow)/incs[1] + 1;
 
     minslice = fpixels[2];
     maxslice = lpixels[2];
-    if (minslice > maxslice) {
-        nsliceiter = (minslice - maxslice + incs[2]) / incs[2];
-    } else {
-        nsliceiter = (maxslice - minslice + incs[2]) / incs[2];
-    }
+    nsliceiter = labs(maxslice - minslice)/incs[2] + 1;
 
     mincube = fpixels[3];
     maxcube = lpixels[3];
-    if (mincube > maxcube) {
-        ncubeiter = (mincube - maxcube + incs[3]) / incs[3];
-    } else {
-        ncubeiter = (maxcube - mincube + incs[3]) / incs[3];
-    }
+    ncubeiter = labs(maxcube - mincube)/incs[3] + 1;
 
     firstpix = 1;
     for (kiter = 0; kiter < ncubeiter; kiter++)
@@ -3971,7 +4202,7 @@ int ffinit(fitsfile **fptr,      /* O - FITS file pointer                   */
     int ii, driver, slen, clobber = 0;
     char *url;
     char urltype[MAX_PREFIX_LEN], outfile[FLEN_FILENAME];
-    char tmplfile[FLEN_FILENAME], compspec[80];
+    char tmplfile[FLEN_FILENAME], compspec[FLEN_FILENAME];
     int handle, create_disk_file = 0;
 
     *fptr = 0;              /* initialize null file pointer, */
@@ -4356,7 +4587,7 @@ int fits_init_cfitsio(void)
     {
       printf ("\n!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!\n");
       printf(" Byteswapping is not being done correctly on this system.\n");
-      printf(" Check the MACHINE and BYTESWAPPED definitions in fitsio2.h\n");
+      printf(" Check the CFITSIO_MACHINE and BYTESWAPPED definitions in fitsio2.h\n");
       printf(" Please report this problem to the CFITSIO developers.\n");
       printf(  "!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!\n");
       FFUNLOCK;
@@ -5043,16 +5274,16 @@ int fits_init_cfitsio(void)
             NULL, 
             NULL,
 	    NULL,
-            stream_open,
-            stream_create,
+            fits_stream_open,
+            fits_stream_create,
             NULL,   /* no stream truncate function */
-            stream_close,
+            fits_stream_close,
             NULL,   /* no stream remove */
-            stream_size,
-            stream_flush,
-            stream_seek,
-            stream_read,
-            stream_write);
+            fits_stream_size,
+            fits_stream_flush,
+            fits_stream_seek,
+            fits_stream_read,
+            fits_stream_write);
 
     if (status)
     {
@@ -5468,6 +5699,7 @@ int ffifile2(char *url,       /* input filename */
         {
             if (ptr2-ptr1+3 >= MAX_PREFIX_LEN)
             {
+               free(infile);
                ffpmsg("Name of urltype is too long.");
                return(*status = URL_PARSE_ERROR);
             }
@@ -5545,6 +5777,7 @@ int ffifile2(char *url,       /* input filename */
                 if (infilex) {
 
                     if (strlen(ptr1) > FLEN_FILENAME - 1) {
+                        free(infile);
                         ffpmsg("Name of file is too long.");
                         return(*status = URL_PARSE_ERROR);
                     }
@@ -6119,11 +6352,12 @@ int ffifile2(char *url,       /* input filename */
                     return(*status = URL_PARSE_ERROR);
             }
 
-            strcpy(binspec, ptr1 + 1);       
-            ptr2 = strchr(binspec, ']');
+            strcpy(binspec, ptr1 + 1);
+	    ptr2 = fits_find_match_delim(binspec, ']');
 
             if (ptr2)      /* terminate the binning filter */
             {
+	        --ptr2;    /* points beyond delimeter, so rewind by 1 */
                 *ptr2 = '\0';
 
                 if ( *(--ptr2) == ' ')  /* delete trailing spaces */
@@ -6139,9 +6373,16 @@ int ffifile2(char *url,       /* input filename */
         }
 
         /* delete the binning spec from the row filter string */
-        ptr2 = strchr(ptr1, ']');
-        strcpy(tmpstr, ptr2+1);  /* copy any chars after the binspec */
-        strcpy(ptr1, tmpstr);    /* overwrite binspec */
+	ptr2 = fits_find_match_delim(ptr1+1, ']');
+	if (ptr2) {
+	  strcpy(tmpstr, ptr2);    /* copy any chars after the binspec */
+	  strcpy(ptr1, tmpstr);    /* overwrite binspec */
+	} else {
+	  ffpmsg("input file URL is missing closing bracket ']'");
+	  ffpmsg(rowfilter);
+	  free(infile);
+	  return(*status = URL_PARSE_ERROR);  /* error, no closing ] */
+	}
     }
 
     /* --------------------------------------------------------- */
@@ -6429,7 +6670,7 @@ int ffifile2(char *url,       /* input filename */
 	  if (*ptr3 == '@') hasAt = 1;
 
 	  /* Check for overflow; add extra 4 characters if we have pre-existing expression */
-  	  if (strlen(rowfilterx) + (ptr2-ptr1 + (*rowfilterx)?4:0) > FLEN_FILENAME - 1) {
+  	  if (strlen(rowfilterx) + (ptr2-ptr1-1) + ((*rowfilterx)?4:0) > FLEN_FILENAME - 1) {
 	      free(infile);
 	      return(*status = URL_PARSE_ERROR);
 	  }
@@ -7058,7 +7299,7 @@ int ffexts(char *extspec,
             return(*status = URL_PARSE_ERROR);
         }
 
-	if (ptr2 - ptr1 > FLEN_FILENAME - 1)
+	if (ptr2 - ptr1 > FLEN_VALUE - 1)
 	{
             return(*status = URL_PARSE_ERROR); 
         }
@@ -7071,7 +7312,7 @@ int ffexts(char *extspec,
 
 
         ptr1 = strchr(ptr2, ')');
-        if (!ptr2)
+        if (!ptr1)
         {
             ffpmsg("illegal specification of image in table cell in input URL:");
             ffpmsg(" missing closing ')' character in row expression");
@@ -7316,7 +7557,6 @@ int fits_get_token(char **ptr,
 {
     char *loc, tval[73];
     int slen;
-    double dval;
     
     *token = '\0';
 
@@ -7341,9 +7581,9 @@ int fits_get_token(char **ptr,
 	        /*  The C language does not support a 'D'; replace with 'E' */
 	        if ((loc = strchr(tval, 'D'))) *loc = 'E';
 
-	        dval =  strtod(tval, &loc);
+	        strtod(tval, &loc);
 	    } else {
-	        dval =  strtod(token, &loc);
+	        strtod(token, &loc);
  	    }
 
 	    /* check for read error, or junk following the value */
@@ -7371,7 +7611,6 @@ int fits_get_token2(char **ptr,
 {
     char *loc, tval[73];
     int slen;
-    double dval;
     
     if (*status)
         return(0);
@@ -7403,9 +7642,9 @@ int fits_get_token2(char **ptr,
 	        /*  The C language does not support a 'D'; replace with 'E' */
 	        if ((loc = strchr(tval, 'D'))) *loc = 'E';
 
-	        dval =  strtod(tval, &loc);
+	        strtod(tval, &loc);
 	    } else {
-	        dval =  strtod(*token, &loc);
+	        strtod(*token, &loc);
  	    }
 
 	    /* check for read error, or junk following the value */
@@ -7647,9 +7886,12 @@ int fftrun( fitsfile *fptr,    /* I - FITS file pointer           */
     (fptr->Fptr)->logfilesize = filesize;
     (fptr->Fptr)->bytepos = filesize;
     ffbfeof(fptr, status);   /* eliminate any buffers beyond current EOF */
-    return (*status = 
-     (*driverTable[(fptr->Fptr)->driver].truncate)((fptr->Fptr)->filehandle,
-     filesize) );
+    /* Do not replace a non-zero input status with 0 when truncate succeeds */
+    int tmpstatus = (*driverTable[(fptr->Fptr)->driver].truncate)((fptr->Fptr)->filehandle,
+     filesize);
+    if (tmpstatus)
+       *status = tmpstatus;
+    return (*status);
   }
   else
     return(*status);

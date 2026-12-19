@@ -10,6 +10,7 @@
 /* stddef.h is apparently needed to define size_t */
 #include <stddef.h>
 #include <ctype.h>
+#include <limits.h>
 #include "fitsio2.h"
 /*--------------------------------------------------------------------------*/
 int ffgcvs( fitsfile *fptr,   /* I - FITS file pointer                       */
@@ -79,7 +80,7 @@ int ffgcls( fitsfile *fptr,   /* I - FITS file pointer                       */
     long ii, jj;
     tcolumn *colptr;
     char message[FLEN_ERRMSG], *carray, keyname[FLEN_KEYWORD];
-    char cform[20], dispfmt[20], tmpstr[400], *flgarray, tmpnull[80];
+    char cform[FLEN_VALUE], dispfmt[FLEN_VALUE], tmpstr[400], *flgarray, tmpnull[80];
     unsigned char byteval;
     float *earray;
     double *darray, tscale = 1.0;
@@ -567,7 +568,7 @@ int ffgcls( fitsfile *fptr,   /* I - FITS file pointer                       */
       {
            if (tcode == TBIT)
            {
-               byteval = (char) darray[ii];
+               byteval = (unsigned char) darray[ii];
 
                for (ll=0; ll < 8; ll++)
                {
@@ -612,6 +613,70 @@ int ffgcls( fitsfile *fptr,   /* I - FITS file pointer                       */
     return(*status);
 }
 /*--------------------------------------------------------------------------*/
+static int ffgtdw( fitsfile *fptr,   /* I - FITS file pointer                */
+            int  colnum,      /* I - number of column (1 = 1st col)          */
+            int  *width,      /* O - display width from TDISPn, 0 if none    */
+            int  *status)     /* IO - error status                           */
+/*
+  Get the display width given by the TDISPn keyword of a column, or 0 if
+  the column has no valid TDISPn keyword.  The keyword search starts from
+  the top of the header, so that the result does not depend on the current
+  header position (e.g., if a header contains more than one TDISPn card,
+  successive calls would otherwise find different cards).
+*/
+{
+    tcolumn *colptr;
+    char *cptr;
+    char keyname[FLEN_KEYWORD], dispfmt[FLEN_VALUE];
+    int tcode, tstatus;
+    long testwidth;
+
+    *width = 0;
+
+    if (*status > 0)  /* inherit input status value if > 0 */
+        return(*status);
+
+    colptr  = (fptr->Fptr)->tableptr;   /* point to first column */
+    colptr += (colnum - 1);     /* offset to correct column structure */
+    tcode = abs(colptr->tdatatype);
+
+    ffmaky(fptr, 1, status);    /* search from the top of the header */
+
+    ffkeyn("TDISP", colnum, keyname, status);
+
+    tstatus = 0;
+    if (ffgkys(fptr, keyname, dispfmt, NULL, &tstatus) == 0)
+    {
+          /* parse TDISPn get the display width */
+          cptr = dispfmt;
+          while(*cptr == ' ') /* skip leading blanks */
+              cptr++;
+
+          if (*cptr == 'A' || *cptr == 'a' ||
+              *cptr == 'I' || *cptr == 'i' ||
+              *cptr == 'O' || *cptr == 'o' ||
+              *cptr == 'Z' || *cptr == 'z' ||
+              *cptr == 'F' || *cptr == 'f' ||
+              *cptr == 'E' || *cptr == 'e' ||
+              *cptr == 'D' || *cptr == 'd' ||
+              *cptr == 'G' || *cptr == 'g')
+          {
+
+            while(!isdigit((int) *cptr) && *cptr != '\0') /* find 1st digit */
+              cptr++;
+
+            testwidth = strtol(cptr, 0, 10);
+            if (testwidth >= INT_MIN && testwidth <= INT_MAX)
+            {
+               *width = (int)testwidth;
+               if (tcode >= TCOMPLEX)
+                 *width = (2 * (*width)) + 3;
+            }
+          }
+    }
+    return(*status);
+}
+/*--------------------------------------------------------------------------*/
 int ffgcdw( fitsfile *fptr,   /* I - FITS file pointer                       */
             int  colnum,      /* I - number of column (1 = 1st col)      */
             int  *width,      /* O - display width                       */
@@ -622,7 +687,7 @@ int ffgcdw( fitsfile *fptr,   /* I - FITS file pointer                       */
 {
     tcolumn *colptr;
     char *cptr;
-    char message[FLEN_ERRMSG], keyname[FLEN_KEYWORD], dispfmt[20];
+    char message[FLEN_ERRMSG], keyname[FLEN_KEYWORD], dispfmt[FLEN_VALUE];
     int tcode, hdutype, tstatus, scaled;
     double tscale;
 
@@ -645,35 +710,7 @@ int ffgcdw( fitsfile *fptr,   /* I - FITS file pointer                       */
     tcode = abs(colptr->tdatatype);
 
     /* use the TDISPn keyword if it exists */
-    ffkeyn("TDISP", colnum, keyname, status);
-
-    *width = 0;
-    tstatus = 0;
-    if (ffgkys(fptr, keyname, dispfmt, NULL, &tstatus) == 0)
-    {
-          /* parse TDISPn get the display width */
-          cptr = dispfmt;
-          while(*cptr == ' ') /* skip leading blanks */
-              cptr++;
-
-          if (*cptr == 'A' || *cptr == 'a' ||
-              *cptr == 'I' || *cptr == 'i' ||
-              *cptr == 'O' || *cptr == 'o' ||
-              *cptr == 'Z' || *cptr == 'z' ||
-              *cptr == 'F' || *cptr == 'f' ||
-              *cptr == 'E' || *cptr == 'e' ||
-              *cptr == 'D' || *cptr == 'd' ||
-              *cptr == 'G' || *cptr == 'g')
-          {
-
-            while(!isdigit((int) *cptr) && *cptr != '\0') /* find 1st digit */
-              cptr++;
-
-            *width = atoi(cptr);
-            if (tcode >= TCOMPLEX)
-              *width = (2 * (*width)) + 3;
-          }
-    }
+    ffgtdw(fptr, colnum, width, status);
 
     if (*width == 0)
     {
@@ -746,29 +783,69 @@ int ffgcdw( fitsfile *fptr,   /* I - FITS file pointer                       */
                      *width = 1;
                   else if (tcode == TSTRING)   /* 'A' */
                   {
-		    int typecode;
-		    long int repeat = 0, rwidth = 0;
-		    int gstatus = 0;
+                     if (colptr->tdatatype < 0)
+                     {
+                        /* This is a variable-length string.  The length of  */
+                        /* the string in each row is given by its heap       */
+                        /* descriptor, so report the longest string in the   */
+                        /* column (the same scan that ffuptf makes when it   */
+                        /* rewrites TFORMn as '1PA(len)' on closing the HDU).*/
+                        /* A buffer of this width then holds every row that  */
+                        /* ffgcls2 can return.  If the descriptors cannot be */
+                        /* read, fall back to the maximum length in TFORMn.  */
+                        LONGLONG nrows, jj, length, addr, maxlen = 0;
+                        long formwidth = colptr->twidth;
+                        int dstatus = 0;
 
-		    /* Deal with possible vector string with repeat / width  by parsing
-		       the TFORM=rAw keyword */
-		    if (ffgtcl(fptr, colnum, &typecode, &repeat, &rwidth, &gstatus) == 0 &&
-			rwidth >= 1 && rwidth < repeat) {
-		      *width = rwidth;
+                        nrows = (fptr->Fptr)->numrows;
+                        for (jj = 1; jj <= nrows; jj++)
+                        {
+                            if (ffgdesll(fptr, colnum, jj, &length, &addr,
+                                         &dstatus) > 0)
+                                break;
+                            if (length > maxlen)
+                                maxlen = length;
+                        }
 
-		    } else {
-		      
-		      /* Hmmm, we couldn't parse the TFORM keyword by standard, so just do
-			 simple parsing */
-		      cptr = dispfmt;
-		      while(!isdigit((int) *cptr) && *cptr != '\0') 
-			cptr++;
-		      
-		      *width = atoi(cptr);
-		    }
+                        if (dstatus == 0 && maxlen > 0 && maxlen <= INT_MAX)
+                            *width = (int) maxlen;
+                        else if (formwidth > INT_MAX) 
+                        {
+                           snprintf(message, FLEN_ERRMSG,"Bad TFORM value detected for col %d",
+                                   colnum);
+                           ffpmsg(message);
+                           return(*status = BAD_TFORM);
+                           
+                        }
+                        else
+                            *width = (int) formwidth;
+                     }
+                     else
+                     {
+		        int typecode;
+		        long int repeat = 0, rwidth = 0;
+		        int gstatus = 0;
 
-                    if (*width < 1)
-                         *width = 1;  /* default is at least 1 column */
+		        /* Use the width of the (unit) string from the column structure,
+		           which supports the TFORM=rAw vector string syntax, rather than
+		           parsing the TFORMn card found in the header */
+		        if (ffgtcl(fptr, colnum, &typecode, &repeat, &rwidth, &gstatus) == 0 &&
+			    rwidth >= 1) {
+		          *width = rwidth;
+
+		        } else {
+
+		          /* Hmmm, we couldn't parse the TFORM keyword by standard, so just do
+			     simple parsing */
+		          cptr = dispfmt;
+		          while(!isdigit((int) *cptr) && *cptr != '\0') 
+			    cptr++;
+
+		          *width = atoi(cptr);
+		        }
+                     }
+                     if (*width < 1)
+                          *width = 1;  /* default is at least 1 column */
                   }
             }
         }
@@ -795,7 +872,7 @@ int ffgcls2 ( fitsfile *fptr,   /* I - FITS file pointer                       *
 {
     double dtemp;
     long nullen; 
-    int tcode, maxelem, hdutype, nulcheck;
+    int tcode, maxelem, hdutype, nulcheck, trailing, dwidth=0, varlen = 0;
     long twidth, incre;
     long ii, jj, ntodo;
     LONGLONG repeat, startpos, elemnum, readptr, tnull, rowlen, rownum, remain, next;
@@ -837,6 +914,8 @@ int ffgcls2 ( fitsfile *fptr,   /* I - FITS file pointer                       *
 
     if (tcode == -TSTRING) /* variable length column in a binary table? */
     {
+      varlen = 1;
+
       /* only read a single string; ignore value of firstelem */
 
       if (ffgcprll( fptr, colnum, firstrow, 1, 1, 0, &scale, &zero,
@@ -867,6 +946,24 @@ int ffgcls2 ( fitsfile *fptr,   /* I - FITS file pointer                       *
     }
     else
         return(*status = NOT_ASCII_COL);
+    
+    /* If TDISP keyword exists, dwidth may be different than twidth */
+    if (varlen)
+    {
+        /* Variable length string: twidth is the length of this row's     */
+        /* string, from its heap descriptor, so limit the returned string */
+        /* only to the display width if a TDISPn keyword exists.  (ffgcdw */
+        /* is not used here because it would scan every row's descriptor  */
+        /* on each call.)                                                 */
+        ffgtdw(fptr, colnum, &dwidth, status);
+        if (dwidth == 0)
+            dwidth = (int) twidth;
+    }
+    else
+        ffgcdw(fptr, colnum, &dwidth, status);
+
+    if (dwidth > twidth)
+       dwidth = twidth;
 
     nullen = strlen(snull);   /* length of the undefined pixel string */
     if (nullen == 0)
@@ -908,6 +1005,16 @@ int ffgcls2 ( fitsfile *fptr,   /* I - FITS file pointer                       *
       readptr = startpos + ((LONGLONG)rownum * rowlen) + (elemnum * incre);
       ffmbyt(fptr, readptr, REPORT_EOF, status);  /* move to read position */
 
+      if (twidth < 1 || ntodo < 1 ||
+          (size_t) ntodo > sizeof(cbuff) / (size_t) twidth)
+      {
+         snprintf(message, FLEN_ERRMSG,
+                "Out-of-bounds string read: %ld strings of width %ld (ffgcls2)",
+                ntodo, twidth);
+         ffpmsg(message);
+         return(*status = READ_ERROR);
+      }
+
       /* read the array of strings from the FITS file into the buffer */
 
       if (incre == twidth)
@@ -922,18 +1029,36 @@ int ffgcls2 ( fitsfile *fptr,   /* I - FITS file pointer                       *
 
       for (ii = (long) (next + ntodo - 1); ii >= next; ii--)
       {
-         arrayptr = array[ii] + twidth - 1;
-
-         for (jj = twidth - 1; jj > 0; jj--)  /* ignore trailing blanks */
+         arrayptr = array[ii] + dwidth - 1;
+         /* Don't start copying to output array till in range of
+            dwidth (which may differ from twidth due to TDISP setting).
+            And don't copy trailing blanks. */
+         jj = twidth - 1;
+         trailing=1;
+         while (jj >= dwidth)
          {
-            if (*buffer == ' ')
-            {
-              buffer--;
-              arrayptr--;
-            }
-            else
-              break;
+           if (*buffer != ' ')
+              trailing=0;
+           buffer--;
+           jj--;
          }
+         if (trailing)
+         {
+            /* In range of dwidth now, but so far have only seen 
+               trailing blanks */
+            while (jj > 0)
+            {
+               if (*buffer == ' ')
+               {
+                  buffer--;
+                  arrayptr--;
+                  jj--;
+               }
+               else
+                  break;
+            }
+         }   
+                     
          *(arrayptr + 1) = 0;  /* write the string terminator */
          
          for (; jj >= 0; jj--)    /* copy the string itself */
@@ -989,4 +1114,3 @@ int ffgcls2 ( fitsfile *fptr,   /* I - FITS file pointer                       *
 
     return(*status);
 }
-

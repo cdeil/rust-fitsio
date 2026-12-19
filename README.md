@@ -44,10 +44,9 @@ For example on a mac with homebrew, install `cfitsio` with:
 brew install cfitsio --with-reentrant
 ```
 
-Alternatively, it is possible to automatically have `cargo` automatically
-compile `cfitsio` from source. To do this, you are required to have a C
-compiler, autotools (to run the `configure` script) and make (to run the
-`Makefile`). This functionality is made available with the `fitsio-src` feature:
+The `fitsio-src` feature builds and statically links the bundled CFITSIO
+4.8.0 with thread support. It requires a C compiler, make, pkg-config, and
+zlib development files. The release includes the Autotools configure script.
 
 ```sh
 cargo build --features fitsio-src
@@ -59,6 +58,10 @@ and `make`, `ninja` or another CMake-compatible build tool is available:
 ```sh
 cargo build --features fitsio-src,src-cmake
 ```
+
+CFITSIO 4.8 uses the FITS `TDISPn` display width in its raw string reader.
+The Rust `String` column reader retrieves the full stored field for fixed-width
+character columns in binary and ASCII tables.
 
 For the time being, it's best to stick to the development version from
 github. The code is tested before being pushed and is relatively

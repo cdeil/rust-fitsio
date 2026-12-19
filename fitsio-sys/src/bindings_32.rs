@@ -10637,6 +10637,7 @@ extern "C" {
     ) -> ::std::os::raw::c_int;
 }
 extern "C" {
+    #[cfg(cfitsio_hdecompress = "legacy")]
     pub fn fits_hdecompress(
         input: *mut ::std::os::raw::c_uchar,
         smooth: ::std::os::raw::c_int,
@@ -10646,12 +10647,37 @@ extern "C" {
         scale: *mut ::std::os::raw::c_int,
         status: *mut ::std::os::raw::c_int,
     ) -> ::std::os::raw::c_int;
+    #[cfg(cfitsio_hdecompress = "bounded")]
+    pub fn fits_hdecompress(
+        input: *mut ::std::os::raw::c_uchar,
+        insize: ::std::os::raw::c_long,
+        smooth: ::std::os::raw::c_int,
+        a: *mut ::std::os::raw::c_int,
+        na: ::std::os::raw::c_int,
+        nx: *mut ::std::os::raw::c_int,
+        ny: *mut ::std::os::raw::c_int,
+        scale: *mut ::std::os::raw::c_int,
+        status: *mut ::std::os::raw::c_int,
+    ) -> ::std::os::raw::c_int;
 }
 extern "C" {
+    #[cfg(cfitsio_hdecompress = "legacy")]
     pub fn fits_hdecompress64(
         input: *mut ::std::os::raw::c_uchar,
         smooth: ::std::os::raw::c_int,
         a: *mut LONGLONG,
+        nx: *mut ::std::os::raw::c_int,
+        ny: *mut ::std::os::raw::c_int,
+        scale: *mut ::std::os::raw::c_int,
+        status: *mut ::std::os::raw::c_int,
+    ) -> ::std::os::raw::c_int;
+    #[cfg(cfitsio_hdecompress = "bounded")]
+    pub fn fits_hdecompress64(
+        input: *mut ::std::os::raw::c_uchar,
+        insize: ::std::os::raw::c_long,
+        smooth: ::std::os::raw::c_int,
+        a: *mut LONGLONG,
+        na: ::std::os::raw::c_int,
         nx: *mut ::std::os::raw::c_int,
         ny: *mut ::std::os::raw::c_int,
         scale: *mut ::std::os::raw::c_int,

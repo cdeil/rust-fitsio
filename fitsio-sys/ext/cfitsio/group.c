@@ -593,10 +593,11 @@ int ffgtrm(fitsfile *gfptr,  /* FITS file pointer to group                   */
 
       /* loop over all grouping table members and remove them */
 
-      for(i = nmembers; i > 0 && *status == 0; --i)
-	*status = fits_remove_member(gfptr,i,OPT_RM_ENTRY,status);
+      for(i = nmembers; i > 0 && *status == 0; --i) {
+        *status = fits_remove_member(gfptr,i,OPT_RM_ENTRY,status);
+      }
       
-	break;
+	  break;
 
     case OPT_RM_ALL:
 
@@ -1102,7 +1103,7 @@ int ffgtop(fitsfile *mfptr,  /* FITS file pointer to the member HDU          */
 	  *status = fits_read_key_longstr(mfptr,keyword,&tkeyvalue,comment,
 				      status);
 	  if (0 == *status) {
-	    strcpy(keyvalue,tkeyvalue);
+            snprintf(keyvalue,FLEN_FILENAME,"%s",tkeyvalue);
 	    free(tkeyvalue);
 	  }
 	  
@@ -1780,6 +1781,13 @@ int ffgtam(fitsfile *gfptr,   /* FITS file pointer to grouping table HDU     */
 		  *status = fits_read_key_longstr(mfptr,keyword,&tgrplc,card,
 						  status);
 		  if (0 == *status) {
+                    if (strlen(tgrplc) > FLEN_FILENAME-1)
+                    {
+                       ffpmsg("GRPLCn string is too long (ffgtam)");
+                       *status = URL_PARSE_ERROR;
+                       free(tgrplc);
+                       continue;
+                    }
 		    strcpy(grplc,tgrplc);
 		    free(tgrplc);
 		  }
@@ -3247,8 +3255,19 @@ int ffgmrm(fitsfile *gfptr,  /* FITS file pointer to group table             */
 		      *status = fits_read_key_longstr(mfptr,keyword,&tgrplc,
 						      card, status);
 		      if (0 == *status) {
-			strcpy(grplc,tgrplc);
-			free(tgrplc);
+                        if (strlen(tgrplc) > FLEN_FILENAME-1)
+                        {
+                           snprintf(card,FLEN_CARD,"GRPLC%d keyword string is too long (ffgmrm)",index);
+                           ffpmsg(card);
+                           *status = URL_PARSE_ERROR;
+                           free(tgrplc);
+                           continue;
+                        }
+                        else
+                        {
+			   strcpy(grplc,tgrplc);
+			   free(tgrplc);
+                        }
 		      }
 		      		      
 		      if(*status == KEY_NO_EXIST)
@@ -5396,12 +5415,21 @@ int fits_url2path(char *inpath,  /* input file path string  */
   int absolute;
 
 #if defined(MSDOS) || defined(__WIN32__) || defined(WIN32)
-  char *tmpStr, *saveptr;
+  char *tmpStr;
+  #ifdef _REENTRANT
+  char *saveptr;
+  #endif
 #elif defined(VMS) || defined(vms) || defined(__vms)
   int i;
-  char *tmpStr, *saveptr;
+  char *tmpStr;
+  #ifdef _REENTRANT
+  char *saveptr;
+  #endif
 #elif defined(macintosh)
-  char *tmpStr, *saveptr;
+  char *tmpStr;
+  #ifdef _REENTRANT
+  char *saveptr;
+  #endif
 #endif
 
   if(*status != 0) return(*status);
@@ -6062,7 +6090,9 @@ int fits_clean_url(char *inURL,  /* I input URL string                      */
 {
   grp_stack* mystack; /* stack to hold pieces of URL */
   char* tmp;
+  #ifdef _REENTRANT
   char *saveptr;
+  #endif
 
   if(*status) return *status;
 
@@ -6127,7 +6157,8 @@ int fits_clean_url(char *inURL,  /* I input URL string                      */
       strcat(outURL, tmp);
       strcat(outURL, "/");
     }
-    outURL[strlen(outURL) - 1] = 0; /* blank out trailing / */
+    if (strlen(outURL))
+       outURL[strlen(outURL) - 1] = 0; /* blank out trailing / */
   } while(0);
   delete_grp_stack(&mystack);
   return *status;

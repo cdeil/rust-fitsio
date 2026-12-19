@@ -19,6 +19,18 @@
 
 #endif
 
+#if defined(_WIN32)
+/*
+*  The following #undef is required before the #include <windows.h> 
+*  because the TBYTE definition in fitsio.h conflicts with the usage
+*  of TBYTE as a typedef name in winnt.h.
+*  
+*/ 
+#undef TBYTE
+#include <windows.h>
+#include <malloc.h>
+#endif
+
 #ifdef HAVE_FTRUNCATE
 #if defined(unix) || defined(__unix__)  || defined(__unix) || defined(HAVE_UNISTD_H)
 #include <unistd.h>  /* needed for getcwd prototype on unix machines */
@@ -80,7 +92,7 @@ int file_open(char *filename, int rwmode, int *handle)
 {
     FILE *diskfile;
     int copyhandle, ii, status;
-    char recbuf[2880];
+    char recbuf[2880], *tstEnv=0;
     size_t nread;
 
     /*
@@ -97,6 +109,17 @@ int file_open(char *filename, int rwmode, int *handle)
       if (status) {
         file_outfile[0] = '\0';
         return(status);
+      }
+      
+      tstEnv = getenv("CFITSIO_DISABLE_COPY_RESTRICT");
+      if (!tstEnv || tstEnv[0] != '1')
+      {
+         if (!check_is_file_fits(diskfile))
+         {
+           ffpmsg("Input file is not a FITS file.  Cannot create output file.");
+           ffpmsg(file_outfile);
+           return (FILE_NOT_OPENED);
+         }
       }
       
       /* create the output file */
@@ -160,7 +183,12 @@ int file_openfile(char *filename, int rwmode, FILE **diskfile)
    lowest level routine to physically open a disk file
 */
 {
+#if defined(_WIN32)
+    wchar_t mode[4];
+#else
     char mode[4];
+#endif
+
 
 #if defined(unix) || defined(__unix__) || defined(__unix)
     char tempname[1024], *cptr, user[80];
@@ -177,6 +205,16 @@ int file_openfile(char *filename, int rwmode, FILE **diskfile)
 
 #endif
 
+#if defined(_WIN32)
+    if (rwmode == READWRITE)
+    {
+        wcscpy(mode, L"r+b");    /* open existing file with read-write */
+    }
+    else
+    {
+        wcscpy(mode, L"rb");     /* open existing file readonly */
+    }
+#else
     if (rwmode == READWRITE)
     {
           strcpy(mode, "r+b");    /* open existing file with read-write */
@@ -185,8 +223,9 @@ int file_openfile(char *filename, int rwmode, FILE **diskfile)
     {
           strcpy(mode, "rb");     /* open existing file readonly */
     }
+#endif
 
-#if MACHINE == ALPHAVMS || MACHINE == VAXVMS
+#if CFITSIO_MACHINE == ALPHAVMS || CFITSIO_MACHINE == VAXVMS
         /* specify VMS record structure: fixed format, 2880 byte records */
         /* but force stream mode access to enable random I/O access      */
     *diskfile = fopen(filename, mode, "rfm=fix", "mrs=2880", "ctx=stm"); 
@@ -220,7 +259,7 @@ int file_openfile(char *filename, int rwmode, FILE **diskfile)
         {
             /* copy user name */
             cptr = filename+1;
-            while (*cptr && (*cptr != '/'))
+            while (*cptr && (*cptr != '/') && ii < (int)sizeof(user) - 1)
             {
                 user[ii] = *cptr;
                 cptr++;
@@ -228,8 +267,18 @@ int file_openfile(char *filename, int rwmode, FILE **diskfile)
             }
             user[ii] = '\0';
 
+            if (*cptr && *cptr != '/' && ii >= (int)sizeof(user) - 1)
+            {
+                return(FILE_NOT_OPENED); /* username too long to expand safely */
+            }
+
             /* get structure that includes name of user's home directory */
             pwd = getpwnam(user);
+
+            if (!pwd || !pwd->pw_dir)
+            {
+                return(FILE_NOT_OPENED); /* unknown user or missing home dir */
+            }
 
             /* copy user's home directory */
             if (strlen(pwd->pw_dir) + strlen(cptr) > 1023)
@@ -299,12 +348,58 @@ int file_openfile(char *filename, int rwmode, FILE **diskfile)
 
     }
 
+#elif defined(_WIN32)
+    /* Windows 
+    * 
+	*  Assume that the input filename is in UTF-8 encoding and convert to UTF-16.
+   	*/
+    {
+        UINT inputCodePage = CP_UTF8;
+        /*
+        *  For UTF-8, dwFlags must be set to either 0 or
+        *  MB_ERR_INVALID_CHARS.
+        */
+        DWORD flags = 0;
+        int outputLength = 0, rc = 0;
+        /*
+        *  Call MultiByteToWideChar with an output buffer size of zero to determine
+        *  how large an output buffer is actually necessary.
+        */
+        outputLength = MultiByteToWideChar(
+            inputCodePage,
+            flags,
+            filename,
+            -1,
+            NULL,
+            0
+        );
+
+        /*
+        *  Actually convert the file name to UTF-16
+        */
+        wchar_t *wideFilename = (wchar_t*)malloc(sizeof(wchar_t) * outputLength);
+
+        rc = MultiByteToWideChar(
+            inputCodePage,
+            flags,
+            filename,
+            -1,
+            wideFilename,
+            outputLength
+        );
+
+        /*
+        *  If the conversion worked, open the file.
+        */
+        if (0 != rc)
+            *diskfile = _wfopen(wideFilename, mode);
+        free(wideFilename);
+    }
 #else
-
     /* other non-UNIX machines */
-    *diskfile = fopen(filename, mode); 
-
+	*diskfile = fopen(filename, mode);
 #endif
+
 
     if (!(*diskfile))           /* couldn't open file */
     {
@@ -317,7 +412,11 @@ int file_create(char *filename, int *handle)
 {
     FILE *diskfile;
     int ii;
+#if defined(_WIN32)
+    wchar_t mode[4];
+#else
     char mode[4];
+#endif
  
     int status = 0, rootlen, rootlen2, slen;
     char *cptr, *cpos;
@@ -422,20 +521,77 @@ printf("ABS = %s\n", absURL);
     if (*handle == -1)
        return(TOO_MANY_FILES);    /* too many files opened */
 
+#if defined(_WIN32)
+    wcscpy(mode, L"w+b");    /* create new file with read-write */
+    /* Windows
+    *
+    *  Assume that the input filename is in UTF-8 encoding and convert to UTF-16.
+    */
+    UINT inputCodePage = CP_UTF8;
+    /*
+    *  For UTF-8, dwFlags must be set to either 0 or
+    *  MB_ERR_INVALID_CHARS.
+    */
+    DWORD flags = 0;
+    int outputLength = 0, rc = 0;
+
+    /*
+    *  Call MultiByteToWideChar with an output buffer size of zero to determine
+    *  how large an output buffer is actually necessary.
+    */
+    outputLength = MultiByteToWideChar(
+        inputCodePage,
+        flags,
+        filename,
+        -1,
+        NULL,
+        0
+    );
+
+    /*
+    *  Actually convert the file name to UTF-16
+    */
+    wchar_t* wideFilename = (wchar_t*)malloc(sizeof(wchar_t) * outputLength);
+
+    rc = MultiByteToWideChar(
+        inputCodePage,
+        flags,
+        filename,
+        -1,
+        wideFilename,
+        outputLength
+    );
+    
+    if (0 == rc) return (FILE_NOT_CREATED);
+
+#else
     strcpy(mode, "w+b");    /* create new file with read-write */
+#endif
 
+#if defined(_WIN32)
+    diskfile = _wfopen(wideFilename, L"r");  /* does file already exist? */
+    if (diskfile)
+    {
+        fclose(diskfile);         /* close file and exit with error */
+        free(wideFilename);
+        return(FILE_NOT_CREATED); 
+    }
+#else
     diskfile = fopen(filename, "r"); /* does file already exist? */
-
     if (diskfile)
     {
         fclose(diskfile);         /* close file and exit with error */
         return(FILE_NOT_CREATED); 
     }
+#endif
 
-#if MACHINE == ALPHAVMS || MACHINE == VAXVMS
+#if CFITSIO_MACHINE == ALPHAVMS || CFITSIO_MACHINE == VAXVMS
         /* specify VMS record structure: fixed format, 2880 byte records */
         /* but force stream mode access to enable random I/O access      */
     diskfile = fopen(filename, mode, "rfm=fix", "mrs=2880", "ctx=stm"); 
+#elif defined (_WIN32)
+    diskfile = _wfopen(wideFilename, mode);
+    free(wideFilename);
 #else
     diskfile = fopen(filename, mode); 
 #endif
@@ -460,9 +616,13 @@ int file_truncate(int handle, LONGLONG filesize)
 
 #ifdef HAVE_FTRUNCATE
     int fdesc;
+    int status;
 
     fdesc = fileno(handleTable[handle].fileptr);
-    ftruncate(fdesc, (OFF_T) filesize);
+    status = ftruncate(fdesc, (OFF_T) filesize);
+
+    if (status) { return status; }
+    
     file_seek(handle, filesize);
 
     handleTable[handle].currentpos = filesize;
@@ -579,7 +739,7 @@ int file_flush(int handle)
     /* perhaps others, so seek to original position to be sure. */
     /* This seek will do no harm on other systems.   */
 
-#if MACHINE == IBMPC
+#if CFITSIO_MACHINE == IBMPC
 
     if (file_seek(handle, handleTable[handle].currentpos))
             return(SEEK_ERROR);
@@ -686,7 +846,7 @@ int file_compress_open(char *filename, int rwmode, int *hdl)
 {
     FILE *indiskfile, *outdiskfile;
     int status;
-    char *cptr;
+    char *cptr, *tstEnv=0;
 
     /* open the compressed disk file */
     status = file_openfile(filename, READONLY, &indiskfile);
@@ -697,6 +857,17 @@ int file_compress_open(char *filename, int rwmode, int *hdl)
         return(status);
     }
 
+    tstEnv = getenv("CFITSIO_DISABLE_COPY_RESTRICT");
+    if (!tstEnv || tstEnv[0] != '1')
+    {
+       if (!check_is_file_fits(indiskfile))
+       {
+         ffpmsg("Input file is not a FITS file.  Cannot create output file.");
+         ffpmsg(file_outfile);
+         return (FILE_NOT_OPENED);
+       }
+    }
+      
     /* name of the output uncompressed file is stored in the */
     /* global variable called 'file_outfile'.                */
 
@@ -894,7 +1065,7 @@ int file_checkfile (char *urltype, char *infile, char *outfile)
 
 
 /*--------------------------------------------------------------------------*/
-int stream_open(char *filename, int rwmode, int *handle)
+int fits_stream_open(char *filename, int rwmode, int *handle)
 {
     /*
         read from stdin
@@ -907,7 +1078,7 @@ int stream_open(char *filename, int rwmode, int *handle)
     return(0);
 }
 /*--------------------------------------------------------------------------*/
-int stream_create(char *filename, int *handle)
+int fits_stream_create(char *filename, int *handle)
 {
     /*
         write to stdout
@@ -921,7 +1092,7 @@ int stream_create(char *filename, int *handle)
     return(0);
 }
 /*--------------------------------------------------------------------------*/
-int stream_size(int handle, LONGLONG *filesize)
+int fits_stream_size(int handle, LONGLONG *filesize)
 /*
   return the size of the file in bytes
 */
@@ -933,7 +1104,7 @@ int stream_size(int handle, LONGLONG *filesize)
     return(0);
 }
 /*--------------------------------------------------------------------------*/
-int stream_close(int handle)
+int fits_stream_close(int handle)
 /*
      don't have to close stdin or stdout 
 */
@@ -943,7 +1114,7 @@ int stream_close(int handle)
     return(0);
 }
 /*--------------------------------------------------------------------------*/
-int stream_flush(int handle)
+int fits_stream_flush(int handle)
 /*
   flush the file
 */
@@ -954,7 +1125,7 @@ int stream_flush(int handle)
     return(0);
 }
 /*--------------------------------------------------------------------------*/
-int stream_seek(int handle, LONGLONG offset)
+int fits_stream_seek(int handle, LONGLONG offset)
    /* 
       seeking is not allowed in a stream
    */
@@ -963,7 +1134,7 @@ int stream_seek(int handle, LONGLONG offset)
     return(1);
 }
 /*--------------------------------------------------------------------------*/
-int stream_read(int hdl, void *buffer, long nbytes)
+int fits_stream_read(int hdl, void *buffer, long nbytes)
 /*
      reading from stdin stream 
 */
@@ -985,7 +1156,7 @@ int stream_read(int hdl, void *buffer, long nbytes)
     return(0);
 }
 /*--------------------------------------------------------------------------*/
-int stream_write(int hdl, void *buffer, long nbytes)
+int fits_stream_write(int hdl, void *buffer, long nbytes)
 /*
   write bytes at the current position in the file
 */
@@ -998,7 +1169,3 @@ int stream_write(int hdl, void *buffer, long nbytes)
 
     return(0);
 }
-
-
-
-

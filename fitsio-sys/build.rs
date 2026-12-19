@@ -29,13 +29,94 @@ fn generate_bindings<'p>(include_paths: impl Iterator<Item = &'p PathBuf>) {
     }
 }
 
-/// Copy the CFITSIO sources, leaving out the products of an earlier in-source
-/// build (a checkout or registry copy built by an older fitsio-sys), which
-/// make would otherwise find up to date and link.
-#[cfg(all(feature = "fitsio-src", not(feature = "src-cmake")))]
+#[cfg(feature = "fitsio-src")]
+fn main() {
+    #[cfg(not(feature = "src-cmake"))]
+    use autotools::Config as AutoConfig;
+    #[cfg(feature = "src-cmake")]
+    use cmake::Config as CMakeConfig;
+
+    println!("cargo:rerun-if-changed=ext/cfitsio");
+    println!("cargo:rerun-if-changed=wrapper.h");
+    println!("cargo:rerun-if-changed=default-aliases.rs");
+    println!("cargo:rerun-if-changed=src");
+    let cfitsio_project_dir = PathBuf::from("ext/cfitsio").canonicalize().unwrap();
+
+    // Automake rejects out-of-tree builds if this checkout was previously
+    // configured in place. CMake's MSVC build writes a compatibility header
+    // into the source directory. Use a clean copy for either case.
+    let needs_source_copy = if cfg!(feature = "src-cmake") {
+        env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc")
+    } else {
+        cfitsio_project_dir.join("config.status").exists()
+    };
+    let cfitsio_project_dir = if needs_source_copy {
+        let copy = PathBuf::from(env::var_os("OUT_DIR").unwrap()).join("cfitsio-src");
+        if copy.exists() {
+            std::fs::remove_dir_all(&copy).expect("Could not remove previous CFITSIO source copy");
+        }
+        copy_dir(&cfitsio_project_dir, &copy).expect("Could not copy CFITSIO sources");
+        copy
+    } else {
+        cfitsio_project_dir
+    };
+
+    // Translate rustc optimisation levels to things a C compiler can
+    // understand. I don't know if all C compilers agree here, but it should
+    // at least work for gcc.
+    let opt_level = match std::env::var("OPT_LEVEL").as_ref().map(|o| o.as_str()) {
+        Err(_) => panic!("Something wrong with OPT_LEVEL"),
+        // gcc doesn't handle 'z'. Just set it to 's', which also optimises
+        // for size.
+        Ok("z") => "s",
+        Ok(o) => o,
+    }
+    .to_string();
+
+    let opt_flag = format!("-O{opt_level}");
+
+    #[cfg(not(feature = "src-cmake"))]
+    let dst = AutoConfig::new(&cfitsio_project_dir)
+        .disable("curl", None)
+        .enable("reentrant", None)
+        .cflag(opt_flag)
+        .cflag("-fPIC")
+        .make_target("install-libLTLIBRARIES")
+        .make_target("install-includeHEADERS")
+        .build();
+
+    #[cfg(feature = "src-cmake")]
+    let dst = CMakeConfig::new(&cfitsio_project_dir)
+        .define("USE_CURL", "OFF")
+        .define("BUILD_SHARED_LIBS", "OFF")
+        .define("USE_PTHREADS", "ON")
+        .define("CMAKE_INSTALL_LIBDIR", "lib")
+        .define("TESTS", "OFF")
+        .define("UTILS", "OFF")
+        .cflag(opt_flag)
+        .build();
+
+    let include_dir = dst.join("include");
+    configure_bindings(std::slice::from_ref(&include_dir));
+
+    println!(
+        "cargo:rustc-link-search=native={}",
+        dst.join("lib").display()
+    );
+    println!("cargo:rustc-link-lib=static=cfitsio");
+
+    // The bundled CFITSIO archive uses the platform's zlib for gzip.
+    pkg_config::Config::new()
+        .print_system_libs(true)
+        .probe("zlib")
+        .expect("Building bundled CFITSIO requires zlib development files");
+}
+
+#[cfg(feature = "fitsio-src")]
 fn copy_dir(from: &std::path::Path, to: &std::path::Path) -> std::io::Result<()> {
     const BUILD_PRODUCTS: &[&str] = &[
         "Makefile",
+        "config.cache",
         "config.log",
         "config.status",
         "configure.prev",
@@ -43,6 +124,8 @@ fn copy_dir(from: &std::path::Path, to: &std::path::Path) -> std::io::Result<()>
         "libtool",
         "lib",
         "include",
+        ".deps",
+        ".libs",
         "autom4te.cache",
     ];
     std::fs::create_dir_all(to)?;
@@ -66,90 +149,6 @@ fn copy_dir(from: &std::path::Path, to: &std::path::Path) -> std::io::Result<()>
     Ok(())
 }
 
-#[cfg(feature = "fitsio-src")]
-fn main() {
-    #[cfg(not(feature = "src-cmake"))]
-    use autotools::Config as AutoConfig;
-    #[cfg(feature = "src-cmake")]
-    use cmake::Config as CMakeConfig;
-
-    let cfitsio_project_dir = PathBuf::from("ext/cfitsio");
-    if !cfitsio_project_dir.exists() {
-        panic!(
-            "Expected to find cfitsio source directory {}",
-            cfitsio_project_dir.display()
-        );
-    }
-    // Make sure the source directory isn't empty.
-    match std::fs::read_dir(&cfitsio_project_dir) {
-        Ok(mut d) => {
-            if d.next().is_none() {
-                panic!("cfitsio source directory ext/cfitsio is empty!");
-            }
-        }
-        _ => panic!("Could not read from cfitsio source directory ext/cfitsio !"),
-    }
-
-    generate_aliases_mod_file(std::iter::once(&cfitsio_project_dir));
-
-    // Translate rustc optimisation levels to things a C compiler can
-    // understand. I don't know if all C compilers agree here, but it should
-    // at least work for gcc.
-    let opt_level = match std::env::var("OPT_LEVEL").as_ref().map(|o| o.as_str()) {
-        Err(_) => panic!("Something wrong with OPT_LEVEL"),
-        // gcc doesn't handle 'z'. Just set it to 's', which also optimises
-        // for size.
-        Ok("z") => "s",
-        Ok(o) => o,
-    }
-    .to_string();
-
-    let opt_flag = format!("-O{opt_level}");
-
-    // Configure and build a copy of the sources in OUT_DIR. Building in
-    // ext/cfitsio itself writes into Cargo's shared copy of this crate, and
-    // later builds with other flags, profiles or targets reuse those objects.
-    #[cfg(not(feature = "src-cmake"))]
-    let build_dir = {
-        let dir = PathBuf::from(env::var_os("OUT_DIR").unwrap()).join("cfitsio-src");
-        if dir.exists() {
-            std::fs::remove_dir_all(&dir).expect("Could not remove old cfitsio build copy");
-        }
-        copy_dir(&cfitsio_project_dir, &dir).expect("Could not copy cfitsio sources");
-        dir
-    };
-
-    #[cfg(not(feature = "src-cmake"))]
-    let dst = AutoConfig::new(&build_dir)
-        .disable("curl", None)
-        .enable_shared()
-        .forbid("--enable-shared")
-        .forbid("--enable-static")
-        .enable("reentrant", None)
-        .cflag(opt_flag)
-        .cflag("-fPIE")
-        .insource(true)
-        .build();
-
-    #[cfg(feature = "src-cmake")]
-    let dst = CMakeConfig::new("ext/cfitsio")
-        .define("CMAKE_POLICY_VERSION_MINIMUM", "3.5")
-        .define("UseCurl", "OFF")
-        .define("BUILD_SHARED_LIBS", "OFF")
-        .define("USE_PTHREADS", "ON")
-        .cflag(opt_flag)
-        .cflag("-fPIE")
-        .build();
-
-    generate_bindings(std::iter::once(&dst.join("include")));
-
-    println!(
-        "cargo:rustc-link-search=native={}",
-        dst.join("lib").display()
-    );
-    println!("cargo:rustc-link-lib=static=cfitsio");
-}
-
 #[cfg(not(feature = "fitsio-src"))]
 fn main() {
     // `msys2` does not report the version of cfitsio correctly, so ignore the version specifier for now.
@@ -165,8 +164,7 @@ fn main() {
     config.print_system_cflags(true);
     match config.probe(package_name) {
         Ok(lib) => {
-            generate_bindings(lib.include_paths.iter());
-            generate_aliases_mod_file(lib.include_paths.iter());
+            configure_bindings(&lib.include_paths);
         }
         Err(e) => {
             if let pkg_config::Error::Failure { output, .. } = &e {
@@ -191,6 +189,45 @@ fn main() {
             panic!("Unhandled error: {:?}", e);
         }
     };
+}
+
+fn configure_bindings(include_paths: &[PathBuf]) {
+    #[cfg(not(feature = "with-bindgen"))]
+    detect_hdecompress_abi(include_paths);
+    generate_bindings(include_paths.iter());
+    generate_aliases_mod_file(include_paths.iter());
+}
+
+#[cfg(not(feature = "with-bindgen"))]
+fn detect_hdecompress_abi(include_paths: &[PathBuf]) {
+    println!("cargo:rustc-check-cfg=cfg(cfitsio_hdecompress, values(\"legacy\", \"bounded\"))");
+
+    let header = match include_paths
+        .iter()
+        .map(|path| path.join("fitsio.h"))
+        .find(|path| path.is_file())
+    {
+        Some(header) => header,
+        None => return,
+    };
+    #[cfg(not(feature = "fitsio-src"))]
+    println!("cargo:rerun-if-changed={}", header.display());
+    let header = std::fs::read_to_string(header).expect("Could not read fitsio.h");
+
+    // CFITSIO 4.8 added two buffer lengths to the two raw decompressors.
+    // Key off the declarations so a downstream backport also uses the right ABI.
+    let arity = |symbol| {
+        header
+            .split_once(symbol)
+            .and_then(|(_, tail)| tail.trim_start().strip_prefix('('))
+            .and_then(|tail| tail.split_once(')'))
+            .map(|(arguments, _)| arguments.split(',').count())
+    };
+    match (arity("fits_hdecompress"), arity("fits_hdecompress64")) {
+        (Some(7), Some(7)) => println!("cargo:rustc-cfg=cfitsio_hdecompress=\"legacy\""),
+        (Some(9), Some(9)) => println!("cargo:rustc-cfg=cfitsio_hdecompress=\"bounded\""),
+        _ => {}
+    }
 }
 
 fn generate_aliases_mod_file<'p>(include_paths: impl Iterator<Item = &'p PathBuf>) {
